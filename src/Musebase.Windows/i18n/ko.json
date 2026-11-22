@@ -162,6 +162,7 @@
   "mini.hideOverlay": "오버레이 숨김",
   "mini.settings": "설정",
   "mini.exit": "종료",
+  "mini.adPlaying": "광고 재생 중 · 직전 곡",
   "mini.noTrack": "재생 없음",
   "mini.offset.minus": "-0.5s",
   "mini.offset.plus": "+0.5s",

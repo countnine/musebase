@@ -163,6 +163,7 @@
   "mini.settings": "Settings",
   "mini.exit": "Exit",
   "mini.noTrack": "No track playing",
+  "mini.adPlaying": "Ad playing · last track",
   "mini.offset.minus": "-0.5s",
   "mini.offset.plus": "+0.5s",
   "mini.offset.reset": "Reset",

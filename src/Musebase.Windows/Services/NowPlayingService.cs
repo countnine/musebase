@@ -77,10 +77,20 @@ public sealed class NowPlayingService : INowPlayingSource, IDisposable
     private static readonly TimeSpan BackwardTolerance = TimeSpan.FromSeconds(1.0);
 
     public TrackInfo? CurrentTrack { get; private set; }
+
+    /// <summary>
+    /// 지금 재생 중인 것이 광고(Spotify 광고 → 필러 MP3 재생 구간)인지. 이때 <see cref="CurrentTrack"/>은 null이다.
+    /// </summary>
+    public bool IsAdvertisement { get; private set; }
+
+    /// <summary>광고 직전까지 재생하던 곡. 광고 중 미니창이 이 곡을 계속 보여 준다.</summary>
+    public TrackInfo? LastTrack { get; private set; }
+
     public bool IsPlaying { get; private set; }
 
     public event Action<TrackInfo?>? TrackChanged;
     public event Action<bool>? IsPlayingChanged;
+    public event Action<bool>? AdvertisementChanged;
 
     public static async Task<NowPlayingService> CreateAsync()
     {
@@ -378,6 +388,7 @@ public sealed class NowPlayingService : INowPlayingSource, IDisposable
         lock (_lock) session = _session;
 
         TrackInfo? track = null;
+        var isAd = false;
         if (session is not null)
         {
             try
@@ -391,13 +402,25 @@ public sealed class NowPlayingService : INowPlayingSource, IDisposable
                 // 광고 구간은 곡이 아니다 — 트랙을 만들지 않아 가사 검색·서버 조회가 아예 돌지 않는다.
                 // SMTC에는 광고 플래그·mediaId가 없으므로 실측 검증된 신호 ③(아티스트=Spotify +
                 // 앨범 비어 있음)만 본다. 판정 규칙은 Android와 같은 코드(Engine의 AdSignals)다.
-                if (!string.IsNullOrEmpty(props.Title) && !AdSignals.LooksLikeAd(artist, album))
-                    track = new TrackInfo(props.Title, artist, album, duration, session.SourceAppUserModelId);
+                // 제목이 빈 순간(곡 전환)은 광고로 보지 않는다.
+                if (!string.IsNullOrEmpty(props.Title))
+                {
+                    if (AdSignals.LooksLikeAd(artist, album)) isAd = true;
+                    else track = new TrackInfo(props.Title, artist, album, duration, session.SourceAppUserModelId);
+                }
             }
             catch
             {
                 // 세션이 사라지는 타이밍 레이스 — 트랙 없음으로 처리
             }
+        }
+
+        if (track is not null) LastTrack = track;
+
+        if (isAd != IsAdvertisement)
+        {
+            IsAdvertisement = isAd;
+            AdvertisementChanged?.Invoke(isAd);
         }
 
         if (!Equals(track, CurrentTrack))

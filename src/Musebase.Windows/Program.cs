@@ -902,6 +902,11 @@ internal static class Program
             }
 
             // 가사 상태 + 번역 상태를 합쳐 트레이/미니창에 표시(둘 중 하나만 바뀌어도 재렌더).
+            // 광고 구간(필러 MP3 재생 중): 곡이 없어도 직전 곡을 미니창에 계속 보여 준다.
+            bool AdPlaying() => nowPlaying.IsAdvertisement && nowPlaying.LastTrack is not null;
+
+            void WidgetStatus(string text) => miniWindow?.SetStatus(AdPlaying() ? Loc.T("mini.adPlaying") : text);
+
             void RenderStatus()
             {
                 var status = coordinator.CurrentStatus;
@@ -909,7 +914,7 @@ internal static class Program
                 {
                     trackItem.Header = MenuText(notice);
                     if (tray is { } tt) tt.ToolTipText = Loc.T("tray.tooltip.status", ("status", notice));
-                    miniWindow?.SetStatus(notice);
+                    WidgetStatus(notice);
                     return;
                 }
 
@@ -918,20 +923,27 @@ internal static class Program
                 trackItem.Header = MenuText(text);
                 if (tray is { } t) t.ToolTipText = Loc.T("tray.tooltip.status", ("status", text));
                 // 제어판은 곡명·아티스트를 이미 위에 그리므로 짧은 쪽을 준다.
-                miniWindow?.SetStatus((status is { } s2 ? LocalizeStatusShort(s2) : "") + suffix);
+                WidgetStatus((status is { } s2 ? LocalizeStatusShort(s2) : "") + suffix);
+            }
+
+            void RefreshWidget()
+            {
+                RenderStatus();
+                if (miniWindow is not { } mw) return;
+                var ad = AdPlaying();
+                var track = ad ? nowPlaying.LastTrack : coordinator.CurrentTrack;
+                mw.SetTrack(track?.Title, track?.Artist);
+                mw.RefreshLyricsFeatures();
+                mw.RefreshPlayback();
             }
 
             coordinator.StatusChanged += status =>
             {
-                RenderStatus();
-                if (miniWindow is { } mw)
-                {
-                    mw.SetTrack(coordinator.CurrentTrack?.Title, coordinator.CurrentTrack?.Artist);
-                    mw.RefreshLyricsFeatures();
-                    mw.RefreshPlayback();
-                }
+                RefreshWidget();
                 Log.Write($"[status] {LocalizeStatus(status)}");
             };
+            nowPlaying.TrackChanged += _ => app.Dispatcher.BeginInvoke(RefreshWidget);
+            nowPlaying.AdvertisementChanged += _ => app.Dispatcher.BeginInvoke(RefreshWidget);
 
             // 번역 상태만 바뀌어도(예: 검색 후 번역 완료·한도초과) 소스 옆 표기를 갱신.
             coordinator.TranslationStatusChanged += _ => app.Dispatcher.BeginInvoke(RenderStatus);
@@ -1011,11 +1023,7 @@ internal static class Program
                     if (tray is { } t) t.ToolTipText = Loc.T("tray.tooltip.version", ("version", updater.CurrentVersion.ToString()));
                 }
                 // 미니창의 곡/상태 텍스트도 새 언어로 다시 현지화(버튼 라벨은 MiniWindow가 자체 처리).
-                if (miniWindow is { } mw)
-                {
-                    mw.SetTrack(coordinator.CurrentTrack?.Title, coordinator.CurrentTrack?.Artist);
-                    if (coordinator.CurrentStatus is { } cs2) mw.SetStatus(LocalizeStatus(cs2));
-                }
+                RefreshWidget();
             }
             Loc.CultureChanged += ApplyMenuText;
 
