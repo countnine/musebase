@@ -22,6 +22,8 @@ public sealed class MeaningSettings(LyricsStore store, MeaningOptions environmen
     public const string GeminiModelSetting = "meaning.gemini.model";
     public const string OpenRouterKeySetting = "meaning.openrouter.key";
     public const string OpenRouterModelSetting = "meaning.openrouter.model";
+    public const string AnthropicKeySetting = "meaning.anthropic.key";
+    public const string AnthropicModelSetting = "meaning.anthropic.model";
     public const string FallbackSetting = "meaning.fallback";
     public const string GeminiCapSetting = "meaning.gemini.cap";
     public const string AutoSetting = "meaning.auto";
@@ -30,6 +32,7 @@ public sealed class MeaningSettings(LyricsStore store, MeaningOptions environmen
     private static readonly string[] AllSettings =
     [
         EngineSetting, GeminiKeySetting, GeminiModelSetting, OpenRouterKeySetting, OpenRouterModelSetting,
+        AnthropicKeySetting, AnthropicModelSetting,
         FallbackSetting, GeminiCapSetting, AutoSetting, AutoCapSetting,
     ];
 
@@ -76,7 +79,8 @@ public sealed class MeaningSettings(LyricsStore store, MeaningOptions environmen
     /// <param name="auto">새 곡 자동 생성. null은 손대지 않음.</param>
     public void Save(string? engine, string? geminiKey, string? geminiModel,
                      string? openRouterKey, string? openRouterModel,
-                     string? fallback = null, bool? auto = null, long? geminiCap = null, int? autoCap = null)
+                     string? fallback = null, bool? auto = null, long? geminiCap = null, int? autoCap = null,
+                     string? anthropicKey = null, string? anthropicModel = null)
     {
         lock (_lock)
         {
@@ -85,6 +89,8 @@ public sealed class MeaningSettings(LyricsStore store, MeaningOptions environmen
             Put(GeminiModelSetting, geminiModel);
             Put(OpenRouterKeySetting, openRouterKey);
             Put(OpenRouterModelSetting, openRouterModel);
+            Put(AnthropicKeySetting, anthropicKey);
+            Put(AnthropicModelSetting, anthropicModel);
             // 빈 폴백은 지우지 않고 "none"으로 적는다 — 지우면 환경변수의 폴백이 되살아난다.
             if (fallback is not null)
                 store.SetSetting(FallbackSetting, fallback.Trim().Length == 0 ? MeaningWriterRegistry.None : fallback.Trim());
@@ -132,6 +138,8 @@ public sealed class MeaningSettings(LyricsStore store, MeaningOptions environmen
             GeminiModel = Get(GeminiModelSetting) ?? environment.GeminiModel,
             OpenRouterApiKey = Get(OpenRouterKeySetting) ?? environment.OpenRouterApiKey,
             OpenRouterModel = Get(OpenRouterModelSetting) ?? environment.OpenRouterModel,
+            AnthropicApiKey = Get(AnthropicKeySetting) ?? environment.AnthropicApiKey,
+            AnthropicModel = Get(AnthropicModelSetting) ?? environment.AnthropicModel,
             Fallback = Get(FallbackSetting) ?? environment.Fallback,
             GeminiMonthlyCap = long.TryParse(Get(GeminiCapSetting), out var gc) ? gc : environment.GeminiMonthlyCap,
             AutoGenerate = Get(AutoSetting) is { } auto ? auto == "1" : environment.AutoGenerate,

@@ -25,7 +25,10 @@ public sealed record TranslatorOptions(
     /// 모델마다 다르고(예: Tencent HY-MT2 계열은 4096) 넘기면 응답이 잘려 그 묶음이 통째로
     /// 버려지므로, 아는 값이 있으면 넣는다 — 묶음 크기가 여기서 자동으로 파생된다.
     /// </summary>
-    int? OpenRouterMaxOutputTokens = null);
+    int? OpenRouterMaxOutputTokens = null,
+    string? AnthropicApiKey = null,
+    /// <summary>비우면 <see cref="AnthropicTranslator.DefaultModel"/>. 예: <c>claude-haiku-5-5</c>.</summary>
+    string? AnthropicModel = null);
 
 /// <summary>
 /// 번역 엔진 설명자. 키 필요 여부·무료 여부(UI/기본값 판단)와 생성 팩토리.
@@ -91,6 +94,11 @@ public static class TranslatorRegistry
                     o.OpenRouterApiKey!, o.OpenRouterModel, o.Http,
                     maxOutputTokens: o.OpenRouterMaxOutputTokens),
             ShortName: "OpenRouter"),
+        new("anthropic", "Anthropic Claude (API 키·모델 자유 선택)", RequiresApiKey: true, IsFree: false,
+            o => string.IsNullOrWhiteSpace(o.AnthropicApiKey)
+                ? null
+                : new AnthropicTranslator(o.AnthropicApiKey!, o.AnthropicModel, o.Http),
+            ShortName: "Anthropic"),
     };
 
     public static TranslatorDescriptor? Find(string id) =>

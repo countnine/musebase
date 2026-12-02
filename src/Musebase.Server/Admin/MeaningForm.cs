@@ -10,7 +10,8 @@ namespace Musebase.Server;
 public sealed record MeaningForm(
     string? Engine,
     string? GeminiKey, string? GeminiModel, string? OpenRouterKey, string? OpenRouterModel,
-    string? Fallback, bool? Auto, long? GeminiCap, int? AutoCap)
+    string? Fallback, bool? Auto, long? GeminiCap, int? AutoCap,
+    string? AnthropicKey = null, string? AnthropicModel = null)
 {
     public static MeaningForm Read(IFormCollection form)
     {
@@ -24,11 +25,16 @@ public sealed record MeaningForm(
             Fallback: submitted ? string.Join(",", form["fallback"].ToArray()) : null,
             Auto: submitted ? form["auto"].ToString() == "1" : null,
             GeminiCap: long.TryParse(form["geminiCap"].ToString(), out var gc) ? gc : null,
-            AutoCap: int.TryParse(form["autoCap"].ToString(), out var ac) ? ac : null);
+            AutoCap: int.TryParse(form["autoCap"].ToString(), out var ac) ? ac : null,
+            AnthropicKey: form["anthropicKey"].ToString(),
+            AnthropicModel: form["anthropicModel"].ToString());
     }
 
     public IReadOnlyList<(string Engine, string Reason)> MalformedKeys() =>
-        new (string Engine, string? Key)[] { ("gemini", GeminiKey), ("openrouter", OpenRouterKey) }
+        new (string Engine, string? Key)[]
+            {
+                ("gemini", GeminiKey), ("openrouter", OpenRouterKey), ("anthropic", AnthropicKey),
+            }
             .Where(k => !string.IsNullOrWhiteSpace(k.Key))
             .Select(k => (k.Engine, Reason: MeaningCheckBook.KeyFormatProblem(k.Engine, k.Key!)))
             .Where(k => k.Reason is not null)
@@ -44,6 +50,7 @@ public sealed record MeaningForm(
         {
             GeminiKey = Bad("gemini") ? "" : GeminiKey,
             OpenRouterKey = Bad("openrouter") ? "" : OpenRouterKey,
+            AnthropicKey = Bad("anthropic") ? "" : AnthropicKey,
         }, bad);
     }
 
@@ -58,6 +65,8 @@ public sealed record MeaningForm(
             GeminiModel = Pick(GeminiModel, current.GeminiModel),
             OpenRouterApiKey = Pick(OpenRouterKey, current.OpenRouterApiKey),
             OpenRouterModel = Pick(OpenRouterModel, current.OpenRouterModel),
+            AnthropicApiKey = Pick(AnthropicKey, current.AnthropicApiKey),
+            AnthropicModel = Pick(AnthropicModel, current.AnthropicModel),
             Fallback = Fallback is null ? current.Fallback : Fallback.Length == 0 ? MeaningWriterRegistry.None : Fallback,
             AutoGenerate = Auto ?? current.AutoGenerate,
             GeminiMonthlyCap = GeminiCap ?? current.GeminiMonthlyCap,
@@ -71,6 +80,7 @@ public sealed record MeaningForm(
         var engines = options.ChainIds.ToList();
         if (!string.IsNullOrWhiteSpace(GeminiKey)) engines.Add("gemini");
         if (!string.IsNullOrWhiteSpace(OpenRouterKey)) engines.Add("openrouter");
+        if (!string.IsNullOrWhiteSpace(AnthropicKey)) engines.Add("anthropic");
         return engines.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 }

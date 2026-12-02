@@ -300,6 +300,26 @@ public sealed class SettingsWindow : Window
                 Margin = new Thickness(0, 0, 0, 8),
             });
 
+            // Anthropic은 Claude 모델 이름을 직접 받는다(OpenRouter와 별개의 칸).
+            var anthropicModelBox = new TextBox
+            {
+                Text = settings.AnthropicModel ?? "",
+                Width = 300,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 2, 0, 6),
+                VerticalContentAlignment = VerticalAlignment.Center,
+            };
+            var anthropicModelPanel = new StackPanel { HorizontalAlignment = HorizontalAlignment.Left };
+            anthropicModelPanel.Children.Add(Header("settings.translation.anthropic.model"));
+            anthropicModelPanel.Children.Add(anthropicModelBox);
+            anthropicModelPanel.Children.Add(new TextBlock
+            {
+                Text = Loc.T("settings.translation.anthropic.hint"),
+                Opacity = 0.7,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8),
+            });
+
             // 키 입력 영역(헤더 문구·표시 여부는 선택된 엔진에 따라 바뀐다)
             var keyHeader = Header("settings.translation.engine.header"); // 문구는 아래에서 엔진에 맞게 교체
             var keyHint = new TextBlock
@@ -336,6 +356,8 @@ public sealed class SettingsWindow : Window
                     ? Visibility.Visible : Visibility.Collapsed;
                 modelPanel.Visibility = currentEngineId.Equals("openrouter", StringComparison.OrdinalIgnoreCase)
                     ? Visibility.Visible : Visibility.Collapsed;
+                anthropicModelPanel.Visibility = currentEngineId.Equals("anthropic", StringComparison.OrdinalIgnoreCase)
+                    ? Visibility.Visible : Visibility.Collapsed;
             }
             engineBox.SelectionChanged += (_, _) =>
             {
@@ -351,6 +373,7 @@ public sealed class SettingsWindow : Window
             translation.Children.Add(keyPanel);
             translation.Children.Add(endpointPanel);
             translation.Children.Add(modelPanel);
+            translation.Children.Add(anthropicModelPanel);
             translation.Children.Add(Header("settings.deepl.lang.header"));
             translation.Children.Add(langBox);
 
@@ -774,6 +797,7 @@ public sealed class SettingsWindow : Window
                 settings.TranslationEngine = engineWasDefault && currentEngineId == initialEngineId ? null : currentEngineId;
                 settings.LibreTranslateEndpoint = string.IsNullOrWhiteSpace(endpointBox.Text) ? null : endpointBox.Text.Trim();
                 settings.OpenRouterModel = string.IsNullOrWhiteSpace(modelBox.Text) ? null : modelBox.Text.Trim();
+                settings.AnthropicModel = string.IsNullOrWhiteSpace(anthropicModelBox.Text) ? null : anthropicModelBox.Text.Trim();
                 settings.TranslationFallbackToFree = fallbackCheck.IsChecked == true;
                 settings.EnabledLyricsSources = sourceChecks.Where(s => s.Box.IsChecked == true).Select(s => s.Id).ToList();
                 settings.PreferredSources = preferredChecks.Where(s => s.Box.IsChecked == true).Select(s => s.Id).ToList();
@@ -931,7 +955,7 @@ public sealed class SettingsWindow : Window
         {
             var secrets = new SettingsBackup.Secrets(
                 _settings.DeeplApiKey, _settings.GoogleApiKey, _settings.LibreTranslateApiKey,
-                _settings.OpenRouterApiKey, _settings.LyricsServerToken);
+                _settings.OpenRouterApiKey, _settings.LyricsServerToken, _settings.AnthropicApiKey);
 
             File.WriteAllText(
                 dialog.FileName,

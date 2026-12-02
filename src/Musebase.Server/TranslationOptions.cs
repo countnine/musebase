@@ -41,7 +41,10 @@ public sealed record TranslationOptions(
     /// </summary>
     bool AutoTranslate = true,
     /// <summary>자동 번역이 한 달에 보낼 수 있는 문자 상한(사람이 누르지 않는 경로의 비용 가드).</summary>
-    long AutoMonthlyCap = 400_000)
+    long AutoMonthlyCap = 400_000,
+    /// <summary>Anthropic(Claude 직결) 키. OpenRouter 키와 별개다.</summary>
+    string? AnthropicApiKey = null,
+    string? AnthropicModel = null)
 {
     /// <summary>
     /// `MUSEBASE_TRANSLATE_ENGINE`(레지스트리 id 또는 none — <b>기본 none</b>),
@@ -49,6 +52,7 @@ public sealed record TranslationOptions(
     /// `MUSEBASE_GOOGLE_TRANSLATE_KEY`, `MUSEBASE_MYMEMORY_EMAIL`,
     /// `MUSEBASE_LIBRETRANSLATE_ENDPOINT` / `_KEY`,
     /// `MUSEBASE_TRANSLATE_OPENROUTER_KEY` / `_MODEL`,
+    /// `MUSEBASE_TRANSLATE_ANTHROPIC_KEY` / `_MODEL`,
     /// `MUSEBASE_TRANSLATE_BATCH_LIMIT`(기본 30), `MUSEBASE_TRANSLATE_DELAY_MS`(기본 0),
     /// `MUSEBASE_TRANSLATE_CHAR_BUDGET`(기본 50000 — 확인 화면 상한 입력칸의 바닥값),
     /// `MUSEBASE_TRANSLATE_FALLBACK`(쉼표 구분, 비우면 폴백 없음),
@@ -87,6 +91,8 @@ public sealed record TranslationOptions(
             AutoTranslate: Env("MUSEBASE_TRANSLATE_AUTO") != "0",
             AutoMonthlyCap: long.TryParse(Env("MUSEBASE_TRANSLATE_AUTO_MONTHLY_CAP"), out var autoCap)
                 ? Math.Clamp(autoCap, 0, 100_000_000) : 400_000,
+            AnthropicApiKey: Env("MUSEBASE_TRANSLATE_ANTHROPIC_KEY"),
+            AnthropicModel: Env("MUSEBASE_TRANSLATE_ANTHROPIC_MODEL"),
             BatchLimit: batch,
             DelayMs: delay,
             CharBudget: budget);
@@ -108,14 +114,17 @@ public sealed record TranslationOptions(
     public string EngineName => Descriptor?.Name ?? "끔";
 
     /// <summary>
-    /// 지금 실제로 불릴 모델 이름 — OpenRouter만 해당한다(기계 번역기는 모델 개념이 없다).
+    /// 지금 실제로 불릴 모델 이름 — OpenRouter·Anthropic만 해당한다(기계 번역기는 모델 개념이 없다).
     /// 비워 두면 번역기의 기본값이 쓰이는데, 화면에 빈칸으로 보이면 "설정 안 된 것"으로 읽힌다.
     /// </summary>
-    public string EffectiveModel =>
-        string.Equals(Engine, "openrouter", StringComparison.OrdinalIgnoreCase)
-            ? (string.IsNullOrWhiteSpace(OpenRouterModel)
-                ? OpenRouterTranslator.DefaultModel : OpenRouterModel!.Trim())
-            : "";
+    public string EffectiveModel => Engine.ToLowerInvariant() switch
+    {
+        "openrouter" => string.IsNullOrWhiteSpace(OpenRouterModel)
+            ? OpenRouterTranslator.DefaultModel : OpenRouterModel!.Trim(),
+        "anthropic" => string.IsNullOrWhiteSpace(AnthropicModel)
+            ? AnthropicTranslator.DefaultModel : AnthropicModel!.Trim(),
+        _ => "",
+    };
 
     /// <summary>
     /// 코어 번역기에 넘길 옵션. <b>HttpClient는 의미 생성 쪽의 여유 있는 것</b>(4분)을 쓴다 —
@@ -131,6 +140,8 @@ public sealed record TranslationOptions(
         OpenRouterApiKey: OpenRouterApiKey,
         OpenRouterModel: OpenRouterModel,
         OpenRouterMaxOutputTokens: OpenRouterMaxOutput,
+        AnthropicApiKey: AnthropicApiKey,
+        AnthropicModel: AnthropicModel,
         Http: MeaningHttp.Client);
 
     /// <summary>
@@ -163,6 +174,9 @@ public sealed record TranslationOptions(
                 $"DeepL 키는 36자 UUID이고 Free 키는 끝에 :fx가 붙습니다(넣은 값: {Describe(k)}).",
             "openrouter" when !k.StartsWith("sk-or-", StringComparison.Ordinal) || k.Length < 40 =>
                 $"OpenRouter 키는 sk-or-로 시작합니다(넣은 값: {Describe(k)}).",
+            "anthropic" when !k.StartsWith("sk-ant-", StringComparison.Ordinal) =>
+                $"Anthropic 키는 sk-ant-로 시작합니다(넣은 값: {Describe(k)}). "
+                + "콘솔 → API Keys에서 복사하세요.",
             _ => null,
         };
 
@@ -177,6 +191,7 @@ public sealed record TranslationOptions(
         "deepl" => DeeplApiKey,
         "google" => GoogleApiKey,
         "openrouter" => OpenRouterApiKey,
+        "anthropic" => AnthropicApiKey,
         "libretranslate" => LibreApiKey,
         _ => null,
     };

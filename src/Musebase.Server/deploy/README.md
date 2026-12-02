@@ -289,6 +289,11 @@ MUSEBASE_MEANING_SOURCES=genius,lastfm,wikipedia,musixmatch
 `google/gemini-2.5-flash` …).
 OpenRouter는 Google Cloud 프로젝트가 아예 필요 없어, 프로젝트 한도에 막혔을 때의 우회로이기도 하다.
 
+Claude를 플랫폼 수수료 없이 직접 쓰려면 `MUSEBASE_MEANING_ENGINE=anthropic` + `MUSEBASE_ANTHROPIC_API_KEY`
+(`sk-ant-`로 시작)와 `MUSEBASE_ANTHROPIC_MODEL`(예: `claude-haiku-5-5`)을 넣는다. 번역 쪽은
+`MUSEBASE_TRANSLATE_ENGINE=anthropic` + `MUSEBASE_TRANSLATE_ANTHROPIC_KEY` / `_MODEL`을 쓴다.
+두 엔진 모두 관리 화면에서도 키와 모델을 고를 수 있다.
+
 ### 쓰는 법
 
 - 곡 상세 → **[의미 가져오기]** (다시 누르면 재생성)
@@ -413,6 +418,8 @@ MUSEBASE_DEEPL_API_KEY=...
 MUSEBASE_GOOGLE_TRANSLATE_KEY=...
 MUSEBASE_TRANSLATE_OPENROUTER_KEY=...       # 의미 생성 쪽 키와 별개다(같이 쓰려면 같은 값을 둘 다 넣는다)
 MUSEBASE_TRANSLATE_OPENROUTER_MODEL=google/gemini-2.5-flash
+MUSEBASE_TRANSLATE_ANTHROPIC_KEY=sk-ant-...   # Claude 직결 — OpenRouter 키와 별개다
+MUSEBASE_TRANSLATE_ANTHROPIC_MODEL=claude-haiku-5-5
 MUSEBASE_LIBRETRANSLATE_ENDPOINT=https://내-인스턴스
 MUSEBASE_LIBRETRANSLATE_KEY=...
 MUSEBASE_MYMEMORY_EMAIL=...                 # 선택 — 무키 무료 엔진의 한도를 조금 늘려 준다
@@ -446,7 +453,7 @@ MUSEBASE_TRANSLATE_AUTO_MONTHLY_CAP=400000  # 자동 번역이 한 달에 보낼
 주 엔진이 막히면 적힌 순서대로 이어받는다. 관리 화면의 체크박스로 켜고 끈다(비우면 폴백 없음 =
 이 기능이 생기기 전과 동작이 같다).
 
-- **후보는 키가 필요한 엔진뿐이다**(DeepL·Google·OpenRouter). MyMemory·LibreTranslate 공개
+- **후보는 키가 필요한 엔진뿐이다**(DeepL·Google·OpenRouter·Anthropic). MyMemory·LibreTranslate 공개
   인스턴스로는 **자동으로 넘어가지 않는다** — 그랬다가는 가사 수천 줄이 조용히 공개 서버로 나간다.
   주 엔진으로 고르는 것은 계속 된다(한 곡 확인용). 빠진 후보는 이유와 함께 화면에 적힌다.
 - **한 작업 안에서 한도(456)·인증 실패를 낸 엔진은 그 작업 동안 건너뛴다.** 곡마다 같은 벽에

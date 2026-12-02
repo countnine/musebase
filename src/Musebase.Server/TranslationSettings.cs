@@ -63,6 +63,8 @@ public sealed class TranslationSettings(LyricsStore store, TranslationOptions en
     public const string LibreKeySetting = "translate.libre.key";
     public const string OpenRouterKeySetting = "translate.openrouter.key";
     public const string OpenRouterModelSetting = "translate.openrouter.model";
+    public const string AnthropicKeySetting = "translate.anthropic.key";
+    public const string AnthropicModelSetting = "translate.anthropic.model";
     public const string FallbackSetting = "translate.fallback";
     public const string AutoSetting = "translate.auto";
 
@@ -70,6 +72,7 @@ public sealed class TranslationSettings(LyricsStore store, TranslationOptions en
     [
         EngineSetting, LangSetting, DeeplKeySetting, GoogleKeySetting, MyMemoryEmailSetting,
         LibreEndpointSetting, LibreKeySetting, OpenRouterKeySetting, OpenRouterModelSetting,
+        AnthropicKeySetting, AnthropicModelSetting,
         FallbackSetting, AutoSetting,
     ];
 
@@ -132,7 +135,8 @@ public sealed class TranslationSettings(LyricsStore store, TranslationOptions en
     public void Save(
         string? engine, string? lang, string? deeplKey, string? googleKey, string? myMemoryEmail,
         string? libreEndpoint, string? libreKey, string? openRouterKey, string? openRouterModel,
-        string? fallback = null, bool? auto = null)
+        string? fallback = null, bool? auto = null,
+        string? anthropicKey = null, string? anthropicModel = null)
     {
         lock (_lock)
         {
@@ -145,6 +149,8 @@ public sealed class TranslationSettings(LyricsStore store, TranslationOptions en
             Put(LibreKeySetting, libreKey);
             Put(OpenRouterKeySetting, openRouterKey);
             Put(OpenRouterModelSetting, openRouterModel);
+            Put(AnthropicKeySetting, anthropicKey);
+            Put(AnthropicModelSetting, anthropicModel);
             // 폴백은 비밀이 아니라 화면에 그대로 보이는 값이다 — "빈 칸 = 유지" 규칙(키를 다시 치게
             // 하지 않으려는 것)이 여기엔 해당하지 않는다. 빈 값은 "폴백 없음"이라는 뜻이어야 한다.
             PutExact(FallbackSetting, fallback);
@@ -201,6 +207,8 @@ public sealed class TranslationSettings(LyricsStore store, TranslationOptions en
             LibreApiKey = Get(LibreKeySetting) ?? environment.LibreApiKey,
             OpenRouterApiKey = Get(OpenRouterKeySetting) ?? environment.OpenRouterApiKey,
             OpenRouterModel = Get(OpenRouterModelSetting) ?? environment.OpenRouterModel,
+            AnthropicApiKey = Get(AnthropicKeySetting) ?? environment.AnthropicApiKey,
+            AnthropicModel = Get(AnthropicModelSetting) ?? environment.AnthropicModel,
             Fallback = Get(FallbackSetting) ?? environment.Fallback,
             AutoTranslate = Get(AutoSetting) is { } auto ? auto == "1" : environment.AutoTranslate,
         };

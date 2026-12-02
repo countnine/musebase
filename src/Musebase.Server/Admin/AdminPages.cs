@@ -625,6 +625,7 @@ public static partial class AdminPages
         ["deepl"] = "문자 과금 · Free 키(:fx)는 월 50만 자 무료 — 한도에 닿으면 스스로 알려 줍니다",
         ["google"] = "월 50만 자 무료(매월 $10 크레딧) · 넘겨도 알려 주지 않아 서버가 대신 셉니다",
         ["openrouter"] = "LLM · 토큰 과금(월 31만 자에 약 $0.09) · 권장 모델 google/gemini-2.5-flash-lite",
+        ["anthropic"] = "Claude 직결 · 토큰 과금(플랫폼 수수료 없음) · 모델은 claude-haiku-5-5처럼 정확한 이름",
         ["libretranslate"] = "자체 호스팅 주소가 필요합니다(공개 인스턴스는 2026년부터 유료 키)",
         ["mymemory"] = "무키 공개 서버 · 줄마다 요청 — 한 곡 확인용(폴백으로는 못 씁니다)",
     };
@@ -694,6 +695,8 @@ public static partial class AdminPages
             ("google", KeyInput("googleKey", "Google API 키", "AIza로 시작하는 39자", card.GoogleKeyHint)),
             ("openrouter", KeyInput("openRouterKey", "OpenRouter 키", "sk-or-로 시작", card.OpenRouterKeyHint)
                 + TextInput("openRouterModel", "모델", card.OpenRouterModel, "google/gemini-2.5-flash-lite")),
+            ("anthropic", KeyInput("anthropicKey", "Anthropic API 키", "sk-ant-로 시작", card.AnthropicKeyHint)
+                + TextInput("anthropicModel", "모델", card.AnthropicModel, AnthropicTranslator.DefaultModel)),
             ("libretranslate", TextInput("libreEndpoint", "주소", card.LibreEndpoint, "https://내-인스턴스")
                 + KeyInput("libreKey", "키(선택)", "없으면 비워 두세요", card.LibreKeyHint)),
             ("mymemory", TextInput("myMemoryEmail", "이메일(선택)", card.MyMemoryEmail, "넣으면 무료 한도가 조금 는다")),

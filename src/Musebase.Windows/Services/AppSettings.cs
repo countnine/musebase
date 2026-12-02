@@ -234,6 +234,19 @@ public sealed class AppSettings
     public string? OpenRouterApiKeyEncrypted { get; set; }
 
     /// <summary>
+    /// Anthropic 모델 문자열(예: <c>claude-haiku-5-5</c>). 비면 레지스트리 기본값. 키가 아니라 그냥 이름이다.
+    /// </summary>
+    public string? AnthropicModel { get; set; }
+
+    /// <summary>Anthropic API 키(평문) — 파일엔 암호화본만 저장한다.</summary>
+    [JsonIgnore]
+    public string? AnthropicApiKey { get; set; }
+
+    /// <summary>Anthropic 키의 DPAPI 암호문(base64).</summary>
+    [JsonPropertyName("anthropicApiKeyEnc")]
+    public string? AnthropicApiKeyEncrypted { get; set; }
+
+    /// <summary>
     /// 엔진 id별 API 키 조회(설정 UI가 선택된 엔진의 키를 따라 보여주는 데 쓴다).
     /// 키를 쓰지 않는 엔진(MyMemory 등)은 null.
     /// </summary>
@@ -243,6 +256,7 @@ public sealed class AppSettings
         "google" => GoogleApiKey,
         "libretranslate" => LibreTranslateApiKey,
         "openrouter" => OpenRouterApiKey,
+        "anthropic" => AnthropicApiKey,
         _ => null,
     };
 
@@ -256,6 +270,7 @@ public sealed class AppSettings
             case "google": GoogleApiKey = value; break;
             case "libretranslate": LibreTranslateApiKey = value; break;
             case "openrouter": OpenRouterApiKey = value; break;
+            case "anthropic": AnthropicApiKey = value; break;
         }
     }
 
@@ -335,6 +350,7 @@ public sealed class AppSettings
         GoogleApiKey = _secretStore.Unprotect(GoogleApiKeyEncrypted);
         LibreTranslateApiKey = _secretStore.Unprotect(LibreTranslateApiKeyEncrypted);
         OpenRouterApiKey = _secretStore.Unprotect(OpenRouterApiKeyEncrypted);
+        AnthropicApiKey = _secretStore.Unprotect(AnthropicApiKeyEncrypted);
         LyricsServerToken = _secretStore.Unprotect(LyricsServerTokenEncrypted);
     }
 
@@ -371,6 +387,7 @@ public sealed class AppSettings
         nameof(GoogleApiKey), nameof(GoogleApiKeyEncrypted),
         nameof(LibreTranslateApiKey), nameof(LibreTranslateApiKeyEncrypted),
         nameof(OpenRouterApiKey), nameof(OpenRouterApiKeyEncrypted),
+        nameof(AnthropicApiKey), nameof(AnthropicApiKeyEncrypted),
         nameof(LyricsServerToken), nameof(LyricsServerTokenEncrypted),
         nameof(LegacyDeeplApiKey),
     };
@@ -401,6 +418,7 @@ public sealed class AppSettings
         GoogleApiKey = Taken(s.GoogleApiKey, GoogleApiKey);
         LibreTranslateApiKey = Taken(s.LibreTranslateApiKey, LibreTranslateApiKey);
         OpenRouterApiKey = Taken(s.OpenRouterApiKey, OpenRouterApiKey);
+        AnthropicApiKey = Taken(s.AnthropicApiKey, AnthropicApiKey);
         LyricsServerToken = Taken(s.LyricsServerToken, LyricsServerToken);
 
         static string? Taken(string? fromBackup, string? current) =>
@@ -416,6 +434,7 @@ public sealed class AppSettings
             GoogleApiKeyEncrypted = Seal(GoogleApiKey, GoogleApiKeyEncrypted);
             LibreTranslateApiKeyEncrypted = Seal(LibreTranslateApiKey, LibreTranslateApiKeyEncrypted);
             OpenRouterApiKeyEncrypted = Seal(OpenRouterApiKey, OpenRouterApiKeyEncrypted);
+            AnthropicApiKeyEncrypted = Seal(AnthropicApiKey, AnthropicApiKeyEncrypted);
             LyricsServerTokenEncrypted = Seal(LyricsServerToken, LyricsServerTokenEncrypted);
             LegacyDeeplApiKey = null;
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);

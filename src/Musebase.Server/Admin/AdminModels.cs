@@ -194,7 +194,8 @@ public sealed record MeaningEngineCard(
     /// <summary>지금 쉬고 있는 엔진과 그 이유.</summary>
     IReadOnlyDictionary<string, string>? Paused = null,
     AutoMeaningState? Auto = null,
-    IReadOnlyDictionary<string, EngineCheck>? Checks = null)
+    IReadOnlyDictionary<string, EngineCheck>? Checks = null,
+    string? AnthropicKeyHint = null, string? AnthropicModel = null)
 {
     public static MeaningEngineCard From(
         MeaningOptions options, bool overridden, MeaningEngineGate? gate = null,
@@ -211,7 +212,9 @@ public sealed record MeaningEngineCard(
             .Where(x => x.Why is not null)
             .ToDictionary(x => x.Id, x => x.Why!),
         Auto: auto,
-        Checks: checks);
+        Checks: checks,
+        AnthropicKeyHint: Hint(options.AnthropicApiKey),
+        AnthropicModel: options.AnthropicModel);
 
     /// <summary>폴백으로 켜 둔 엔진.</summary>
     public IReadOnlyList<string> FallbackOn => (Chain ?? []).Skip(1).ToList();
@@ -246,7 +249,8 @@ public sealed record TranslationEngineCard(
     /// <summary>새 곡 자동 번역 상태.</summary>
     AutoTranslateState? Auto = null,
     /// <summary>엔진별 마지막 키 확인 결과(형식 + 실제 호출). 확인한 적 없으면 없음.</summary>
-    IReadOnlyDictionary<string, EngineCheck>? Checks = null)
+    IReadOnlyDictionary<string, EngineCheck>? Checks = null,
+    string? AnthropicKeyHint = null, string? AnthropicModel = null)
 {
     public static TranslationEngineCard From(
         TranslationOptions o, bool overridden, int cacheRows,
@@ -265,7 +269,9 @@ public sealed record TranslationEngineCard(
         FallbackOn: o.ChainIds.Skip(1).ToList(),
         Usage: usage ?? [],
         Auto: auto,
-        Checks: checks);
+        Checks: checks,
+        AnthropicKeyHint: MeaningEngineCard.Hint(o.AnthropicApiKey),
+        AnthropicModel: o.AnthropicModel);
 }
 
 /// <summary>새 곡 자동 의미 생성 — 켜 둠 / 실제로 도는 중 / 대기 곡 / 이번 달 곡 수·상한 / 마지막 요약.</summary>

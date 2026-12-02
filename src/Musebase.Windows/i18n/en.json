@@ -27,6 +27,8 @@
   "settings.translation.engine.header": "Translation engine",
   "settings.translation.none": "Off (show server/provider translations only)",
   "settings.translation.libre.endpoint": "LibreTranslate endpoint (blank = default; self-host for reliability)",
+  "settings.translation.anthropic.model": "Anthropic model (blank = claude-haiku-5-5)",
+  "settings.translation.anthropic.hint": "Calls Claude directly with your Anthropic API key. Enter the exact model name, e.g. claude-haiku-5-5. Like other LLMs, a batch whose line count is off is shown untranslated.",
   "settings.translation.openrouter.model": "OpenRouter model (blank = google/gemini-2.5-flash)",
   "settings.translation.openrouter.hint": "One key, many models. e.g. anthropic/claude-opus-5, openai/gpt-5-mini. Unlike machine translators an LLM can return the wrong number of lines; those batches are shown untranslated rather than misaligned.",
   "settings.sources.header": "Lyrics sources",

@@ -36,6 +36,7 @@ public sealed class MeaningCheckBook
                 $"Gemini 키는 AIza…(39자) 또는 AQ.…로 시작합니다 — 넣은 값은 {k.Length}자, " +
                 $"'{(k.Length >= 4 ? k[..4] : k)}…'로 시작합니다",
             "openrouter" => TranslationOptions.KeyFormatProblem("openrouter", k),
+            "anthropic" => TranslationOptions.KeyFormatProblem("anthropic", k),
             _ => null,
         };
     }
@@ -61,6 +62,7 @@ public sealed class MeaningCheckBook
         {
             "gemini" => options.GeminiApiKey,
             "openrouter" => options.OpenRouterApiKey,
+            "anthropic" => options.AnthropicApiKey,
             _ => null,
         };
         if (key is { Length: > 0 } && KeyFormatProblem(engine, key) is { } bad)
