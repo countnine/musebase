@@ -74,6 +74,8 @@ public class AnthropicTests
         Assert.Equal("2023-06-01", request.Headers.GetValues("anthropic-version").Single());
         Assert.Contains("\"max_tokens\"", request.Body);
         Assert.Contains("\"model\":\"claude-haiku-5-5\"", request.Body);
+        // 최신 모델은 temperature를 거절한다 — 보내면 400이 난다.
+        Assert.DoesNotContain("temperature", request.Body);
     }
 
     [Fact]

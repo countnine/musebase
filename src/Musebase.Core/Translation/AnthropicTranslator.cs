@@ -97,7 +97,6 @@ public sealed class AnthropicTranslator : ITranslator
             var payload = new MessagesRequest
             {
                 Model = Model,
-                Temperature = 0,
                 MaxTokens = Math.Clamp((lines.Sum(l => l.Length) * 2) + 256, 256, _maxOutputTokens),
                 Messages = [new MessageIn { Role = "user", Content = Prompt(lines, language) }],
             };
@@ -164,7 +163,10 @@ public sealed class AnthropicTranslator : ITranslator
         [property: JsonPropertyName("max_tokens")]
         public int MaxTokens { get; init; } = 2000;
 
-        public double Temperature { get; init; }
+        /// <summary>
+        /// <c>temperature</c>는 보내지 않는다 — <c>claude-haiku-5-5</c>는 이 파라미터를 거절한다(400,
+        /// "temperature is deprecated for this model"). 기본값으로도 줄 일치 검사는 그대로 막아 준다.
+        /// </summary>
         public MessageIn[] Messages { get; init; } = [];
     }
 
