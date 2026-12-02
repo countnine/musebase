@@ -947,13 +947,32 @@ internal static class Program
 
             // 번역 상태만 바뀌어도(예: 검색 후 번역 완료·한도초과) 소스 옆 표기를 갱신.
             coordinator.TranslationStatusChanged += _ => app.Dispatcher.BeginInvoke(RenderStatus);
+            // 광고 중 필러 MP3의 곡 정보(Mutefy가 쓰는 상태 파일)가 있으면 가사 줄 자리에 우선 표시한다.
+            DisplayLine? coordinatorLine = null;
+            FillerNowPlaying.Track? fillerTrack = null;
+            void ApplyOverlayLine() =>
+                overlay.SetLine(fillerTrack is { } filler ? new DisplayLine(filler.Display, null) : coordinatorLine);
+            var fillerTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            fillerTimer.Tick += (_, _) =>
+            {
+                var current = FillerNowPlaying.TryRead();
+                if (current == fillerTrack) return;
+                fillerTrack = current;
+                ApplyOverlayLine();
+            };
+            fillerTimer.Start();
+
             coordinator.CurrentLineChanged += line =>
             {
-                overlay.SetLine(line);
+                coordinatorLine = line;
+                ApplyOverlayLine();
                 if (line?.Content is { } content)
                     Log.Write($"[line] {content}{(line.Translation is { } t ? $" / {t}" : "")}");
             };
-            coordinator.LineProgressChanged += overlay.SetProgress;
+            coordinator.LineProgressChanged += progress =>
+            {
+                if (fillerTrack is null) overlay.SetProgress(progress);
+            };
 
             // --demo: 내장 데모 가사를 3초 주기로 순환 (오버레이 검증/시연용, SMTC 불필요)
             if (args.Contains("--demo"))
