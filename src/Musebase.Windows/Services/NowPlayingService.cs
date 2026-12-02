@@ -382,6 +382,28 @@ public sealed class NowPlayingService : INowPlayingSource, IDisposable
         }
     }
 
+    /// <summary>
+    /// 애플 뮤직 등은 SMTC 아티스트 칸에 "아티스트 — 앨범"을 한 문자열로 넣는다. 가사 검색이 맞으려면
+    /// 아티스트만 남겨야 하므로 구분 기호 뒤를 떼고, 앨범이 비어 있으면 그 자리를 앨범으로 쓴다.
+    /// </summary>
+    private static (string Artist, string Album) NormalizeArtistAlbum(string? artist, string? album)
+    {
+        artist ??= "";
+        album ??= "";
+
+        foreach (var separator in new[] { " — ", " – " })
+        {
+            var index = artist.IndexOf(separator, StringComparison.Ordinal);
+            if (index <= 0) continue;
+
+            var head = artist[..index].Trim();
+            var tail = artist[(index + separator.Length)..].Trim();
+            return (head, album.Length == 0 ? tail : album);
+        }
+
+        return (artist, album);
+    }
+
     private async Task RefreshTrackAsync()
     {
         Session? session;
@@ -396,8 +418,7 @@ public sealed class NowPlayingService : INowPlayingSource, IDisposable
                 var props = await session.TryGetMediaPropertiesAsync();
                 var timeline = session.GetTimelineProperties();
                 var duration = timeline.EndTime > TimeSpan.Zero ? timeline.EndTime : (TimeSpan?)null;
-                var artist = props.Artist ?? "";
-                var album = props.AlbumTitle ?? "";
+                var (artist, album) = NormalizeArtistAlbum(props.Artist, props.AlbumTitle);
 
                 // 광고 구간은 곡이 아니다 — 트랙을 만들지 않아 가사 검색·서버 조회가 아예 돌지 않는다.
                 // SMTC에는 광고 플래그·mediaId가 없으므로 실측 검증된 신호 ③(아티스트=Spotify +
