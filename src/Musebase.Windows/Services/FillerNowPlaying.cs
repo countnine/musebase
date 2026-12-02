@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Text.Json;
 
 namespace Musebase.Windows.Services;
@@ -17,13 +18,9 @@ public static class FillerNowPlaying
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Mutefy", "filler-now.json");
 
-    public sealed record Track(string Title, string Artist)
-    {
-        /// <summary>가사 줄 자리에 보여 줄 문자열.</summary>
-        public string Display => string.IsNullOrEmpty(Artist) ? $"♪ {Title}" : $"♪ {Title} — {Artist}";
-    }
-
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
+
+    public sealed record Track(string Title, string Artist);
 
     private sealed record Payload(string? Title, string? Artist, string? UpdatedAtUtc);
 
@@ -39,7 +36,10 @@ public static class FillerNowPlaying
             if (!DateTimeOffset.TryParse(payload.UpdatedAtUtc, out var updated)) return null;
             if (Math.Abs((DateTimeOffset.UtcNow - updated).TotalSeconds) > MaxAge.TotalSeconds) return null;
 
-            return new Track(payload.Title, payload.Artist ?? string.Empty);
+            // 파일명이 NFD(자소 분리)로 저장된 경우 한글이 쪼개져 보이므로 NFC로 맞춘다.
+            return new Track(
+                payload.Title.Normalize(NormalizationForm.FormC),
+                (payload.Artist ?? string.Empty).Normalize(NormalizationForm.FormC));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
