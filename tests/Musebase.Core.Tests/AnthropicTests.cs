@@ -90,6 +90,25 @@ public class AnthropicTests
     }
 
     [Fact]
+    public async Task 번역_실패는_상태_코드와_공급자_이유를_함께_올린다()
+    {
+        var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent(
+                """{"type":"error","error":{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}""",
+                Encoding.UTF8, "application/json"),
+        });
+        var translator = new AnthropicTranslator("sk-ant-test", http: handler.Client);
+
+        var error = await Assert.ThrowsAsync<ProviderHttpException>(() =>
+            translator.TranslateAsync(["hello"], "KO"));
+
+        Assert.Equal(HttpStatusCode.BadRequest, error.StatusCode);
+        Assert.Equal("`temperature` is deprecated for this model.", error.Detail);
+        Assert.Contains("temperature", error.Message);
+    }
+
+    [Fact]
     public async Task 번역_줄_수가_어긋나면_그_묶음을_버린다()
     {
         // LLM이 두 줄을 한 줄로 합친 경우 — 밀린 번역을 보여 주느니 번역 없음이 낫다.

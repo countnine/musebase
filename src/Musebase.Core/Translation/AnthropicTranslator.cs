@@ -109,8 +109,9 @@ public sealed class AnthropicTranslator : ITranslator
             request.Headers.Add("anthropic-version", ApiVersion);
 
             using var response = await _http.SendAsync(request, cts.Token).ConfigureAwait(false);
-            // 상태 코드를 실어 올린다 — 폴백 체인이 429(한도)·401(키)을 구분해야 한다.
-            response.EnsureSuccessStatusCode();
+            // 상태 코드와 공급자의 이유를 함께 올린다 — 폴백은 429·401을 구분하고, 화면은 이유를 보여 준다.
+            if (!response.IsSuccessStatusCode)
+                throw await ProviderHttpException.FromResponseAsync(response, cts.Token).ConfigureAwait(false);
 
             var body = await response.Content.ReadFromJsonAsync<MessagesResponse>(Json, cts.Token).ConfigureAwait(false);
             var text = body?.Content?.FirstOrDefault(b => b.Type == "text")?.Text;
