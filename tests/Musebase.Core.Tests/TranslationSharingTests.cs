@@ -180,6 +180,8 @@ public class TranslationSharingTests
             remote, out _, provider: new StubProvider(Plain), noTranslator: true);
         coordinator.ServerTranslationPollMs = 20;
         coordinator.ServerTranslationWaitMs = 200;
+        coordinator.ServerTranslationWatchPollMs = 20;
+        coordinator.ServerTranslationWatchMs = 200;
         coordinator.Start();
 
         await WaitAsync(() => remote.Lookups >= 3, "재조회");
@@ -189,6 +191,42 @@ public class TranslationSharingTests
 
         Assert.Equal(lookups, remote.Lookups); // 대기 시간이 지나면 더 묻지 않는다
         Assert.DoesNotContain("[tr:ko]", coordinator.CurrentLyrics!.ToString());
+    }
+
+    [Fact]
+    public async Task 첫_대기를_넘겨_번역이_와도_같은_곡이면_받는다()
+    {
+        // 서버 번역은 10초를 넘기기도 한다 — 첫 대기에서 포기하면 이 재생 내내 번역이 안 보인다.
+        var remote = new FakeRemoteCache(null) { ArrivingLrc = Translated, ArriveAfter = 12 };
+        using var coordinator = NewCoordinator(
+            remote, out _, provider: new StubProvider(Plain), noTranslator: true);
+        coordinator.ServerTranslationPollMs = 20;
+        coordinator.ServerTranslationWaitMs = 100;
+        coordinator.ServerTranslationWatchPollMs = 20;
+        coordinator.ServerTranslationWatchMs = 5_000;
+        coordinator.Start();
+
+        await WaitAsync(() => coordinator.CurrentLyrics?.ToString().Contains("[tr:ko]") == true, "늦은 서버 번역 수신");
+
+        Assert.True(remote.Lookups >= 12);
+        Assert.Equal(TranslationDisplayStatus.Cache, coordinator.CurrentTranslationStatus);
+    }
+
+    [Fact]
+    public async Task 다른_기기가_올린_번역_없는_곡도_서버_번역이_끝날_때까지_기다려_받는다()
+    {
+        // 서버에 이미 원문만 있는 곡 — 이 기기는 번역기가 없으니, 서버가 번역을 채울 때까지 기다린다.
+        var remote = new FakeRemoteCache(Plain) { ArrivingLrc = Translated, ArriveAfter = 3 };
+        using var coordinator = NewCoordinator(remote, out _, noTranslator: true);
+        coordinator.ServerTranslationPollMs = 20;
+        coordinator.ServerTranslationWaitMs = 200;
+        coordinator.ServerTranslationWatchPollMs = 20;
+        coordinator.ServerTranslationWatchMs = 5_000;
+        coordinator.Start();
+
+        await WaitAsync(() => coordinator.CurrentLyrics?.ToString().Contains("[tr:ko]") == true, "서버 번역 수신");
+
+        Assert.True(remote.Lookups >= 3);
     }
 
     [Fact]

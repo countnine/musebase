@@ -47,6 +47,16 @@ public sealed class LyricsCoordinator : IDisposable
     /// <summary>위 대기 동안 서버에 다시 묻는 간격(ms).</summary>
     public int ServerTranslationPollMs { get; set; } = 2_500;
 
+    /// <summary>
+    /// 첫 대기(<see cref="ServerTranslationWaitMs"/>)가 끝난 뒤에도 같은 곡이 재생되는 동안 서버 번역을
+    /// 더 기다리는 시간(ms). 긴 곡·느린 모델은 10초 안에 끝나지 않는데, 그때 포기하면 다음 재생 전까지
+    /// 번역이 영영 보이지 않는다. 곡이 바뀌면 검색 취소와 함께 멈춘다.
+    /// </summary>
+    public int ServerTranslationWatchMs { get; set; } = 180_000;
+
+    /// <summary>추가 대기 동안 다시 묻는 간격(ms).</summary>
+    public int ServerTranslationWatchPollMs { get; set; } = 5_000;
+
     // 텔레메트리 발화 제어: playback_source는 같은 트랙 반복 발화 방지, translation은 곡당 1회
     private string? _lastPlaybackSourceKey;
     private bool _translationReported;
@@ -317,6 +327,8 @@ public sealed class LyricsCoordinator : IDisposable
                 // 서버 저장본에 대상 언어 번역이 없으면 여기서 채우고, 채운 결과를 서버에 되돌린다.
                 // 이게 없으면 기기마다 같은 곡을 각자 번역하게 된다(공유의 핵심 경로).
                 await TranslateAsync(remote, remoteCts.Token, persistAfter: true);
+                // 서버에 아직 번역이 없는 곡(다른 기기가 올리고 서버가 번역 중)이면 완료될 때까지 기다려 받는다.
+                await WaitForServerTranslationAsync(track, remote, remoteCts.Token);
                 return;
             }
 
@@ -435,9 +447,7 @@ public sealed class LyricsCoordinator : IDisposable
                     CurrentLyrics is { } uploaded && !HasTargetTranslation(uploaded))
                 {
                     try { await upload; } catch { /* 업로드 실패는 구현이 삼킨다 — 기다려도 소용없을 뿐 */ }
-                    if (!await TryTakeServerTranslationAsync(
-                            track, uploaded, ServerTranslationPollMs, ServerTranslationWaitMs, cts.Token))
-                        Log?.Invoke($"[server] 서버 번역이 아직 없습니다 — 다음 재생 때 받습니다: {track}");
+                    await WaitForServerTranslationAsync(track, uploaded, cts.Token);
                 }
             }
         }
@@ -735,6 +745,24 @@ public sealed class LyricsCoordinator : IDisposable
         while (DateTimeOffset.UtcNow < deadline);
 
         return false;
+    }
+
+    /// <summary>
+    /// 대상 언어 번역이 없는 서버 가사에 대해, 서버가 번역을 채울 때까지 기다려 화면에 붙인다.
+    /// 빠른 확인(<see cref="ServerTranslationWaitMs"/>) 뒤에도 없으면 같은 곡이 재생되는 동안
+    /// (<see cref="ServerTranslationWatchMs"/>) 더 기다린다. 곡이 바뀌면 <paramref name="ct"/>가 취소돼 멈춘다.
+    /// </summary>
+    private async Task WaitForServerTranslationAsync(TrackInfo track, Lyrics current, CancellationToken ct)
+    {
+        if (!CanReceiveServerTranslation || HasTargetTranslation(current)) return;
+
+        if (await TryTakeServerTranslationAsync(track, current, ServerTranslationPollMs, ServerTranslationWaitMs, ct))
+            return;
+        if (await TryTakeServerTranslationAsync(track, current, ServerTranslationWatchPollMs, ServerTranslationWatchMs, ct))
+            return;
+
+        if (!ct.IsCancellationRequested)
+            Log?.Invoke($"[server] 서버 번역이 끝내 오지 않았습니다 — 다음 재생 때 받습니다: {track}");
     }
 
     /// <summary>
