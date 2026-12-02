@@ -34,6 +34,7 @@ internal static class Program
             var settings = AppSettings.Load();
             Loc.Initialize(settings.UiLanguage); // UI 다국어: 창 생성 전에 언어 확정
             var nowPlaying = await NowPlayingService.CreateAsync();
+            var fillerSource = new FillerAwareNowPlaying(nowPlaying);
 
             // ---- 텔레메트리(익명 옵트인, ADR-0004) ----
             // 동의가 꺼져 있으면 Track이 즉시 무시(수집 자체 안 함). 큐·업로드는 클라이언트가 관리.
@@ -138,7 +139,7 @@ internal static class Program
 
             // 공유 조합 팩토리로 코디네이터 조립(동일 조합을 Android/서버가 재사용)
             var coordinator = LyricsEngineFactory.Create(
-                nowPlaying, new WpfEngineDispatcher(app.Dispatcher), CurrentConfig(), translationCache, Log.Write,
+                fillerSource, new WpfEngineDispatcher(app.Dispatcher), CurrentConfig(), translationCache, Log.Write,
                 telemetry: telemetry, // 엔진 계측(lyrics_search/translation/wrong_lyrics/…) 활성화
                 onTranslationFailure: OnTranslationFailure); // 번역 실패 로깅·힌트
 
@@ -726,7 +727,7 @@ internal static class Program
                 ReviveOverlay: ReviveOverlay,
                 OpenSettings: OpenSettings,
                 Exit: ExitApp,
-                GetControls: () => nowPlaying.GetControls(),
+                GetControls: () => fillerSource.GetControls(),
                 IsPlaying: () => nowPlaying.IsPlaying,
                 OnPrevious: MediaPrevious,
                 OnPlayPause: MediaPlayPause,
@@ -746,7 +747,7 @@ internal static class Program
                 SetLoved: loved => WithTrack(t => coordinator.RemoteCache?.SetLovedAsync(t.Title, t.Artist, loved)),
                 RefreshCover: () => WithTrack(t => coordinator.RemoteCache?.RefreshCoverAsync(t.Title, t.Artist)),
                 // 재생 앱이 SMTC에 실어 보낸 표지 — 키도 네트워크도 필요 없고 음원과 정확히 맞는다.
-                GetThumbnail: () => nowPlaying.GetThumbnailAsync(),
+                GetThumbnail: () => fillerSource.GetThumbnailAsync(),
                 // 새 곡은 서버가 곧 만든다 — 만드는 중이면 잠시 기다렸다 받는다(곡이 바뀌면 창이 답을 버린다).
                 GetMeaning: () => coordinator.CurrentTrack is { } t && coordinator.RemoteCache is { } rc
                     ? Musebase.Core.Search.MeaningFetch.AwaitAsync(rc, t.Title, t.Artist)
@@ -926,32 +927,13 @@ internal static class Program
                 WidgetStatus((status is { } s2 ? LocalizeStatusShort(s2) : "") + suffix);
             }
 
-            // 광고 중 필러 MP3의 곡 정보(Mutefy 상태 파일)를 위젯 제목·아티스트 자리에 표시한다.
-            FillerNowPlaying.Track? fillerTrack = null;
-            var fillerTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-            fillerTimer.Tick += (_, _) =>
-            {
-                var current = FillerNowPlaying.TryRead();
-                if (current == fillerTrack) return;
-                fillerTrack = current;
-                RefreshWidget();
-            };
-            fillerTimer.Start();
-
             void RefreshWidget()
             {
                 RenderStatus();
                 if (miniWindow is not { } mw) return;
-                if (fillerTrack is { } filler)
-                {
-                    mw.SetFillerTrack(filler.Title, filler.Artist);
-                }
-                else
-                {
-                    var ad = AdPlaying();
-                    var track = ad ? nowPlaying.LastTrack : coordinator.CurrentTrack;
-                    mw.SetTrack(track?.Title, track?.Artist);
-                }
+                var ad = AdPlaying();
+                var track = ad && fillerSource.Filler is null ? nowPlaying.LastTrack : coordinator.CurrentTrack;
+                mw.SetTrack(track?.Title, track?.Artist);
                 mw.RefreshLyricsFeatures();
                 mw.RefreshPlayback();
             }
@@ -962,6 +944,7 @@ internal static class Program
                 Log.Write($"[status] {LocalizeStatus(status)}");
             };
             nowPlaying.TrackChanged += _ => app.Dispatcher.BeginInvoke(RefreshWidget);
+            fillerSource.TrackChanged += _ => app.Dispatcher.BeginInvoke(RefreshWidget);
             nowPlaying.AdvertisementChanged += _ => app.Dispatcher.BeginInvoke(RefreshWidget);
 
             // 번역 상태만 바뀌어도(예: 검색 후 번역 완료·한도초과) 소스 옆 표기를 갱신.

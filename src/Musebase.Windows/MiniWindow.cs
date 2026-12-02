@@ -1359,19 +1359,6 @@ public sealed class MiniWindow : Window
     // ---- 갱신(트레이와 동기화) ----
 
     /// <summary>가사 소스/상태 한 줄을 갱신한다(코디네이터 CurrentStatus 현지화 문자열).</summary>
-    /// <summary>광고 중 재생되는 필러 MP3의 곡을 제목·아티스트 자리에 보여 준다. 가사 검색·부가 정보는 끈다.</summary>
-    public void SetFillerTrack(string title, string artist)
-    {
-        _title.Text = _restTitle.Text = title;
-        _artist.Text = _restArtist.Text = artist;
-        FitTitle();
-        _artist.Visibility = _restArtist.Visibility = string.IsNullOrEmpty(artist) ? Visibility.Collapsed : Visibility.Visible;
-        _extrasEpoch++;
-        _fetchedKey = null;
-        _extrasFailed = false;
-        ApplyExtras(null);
-    }
-
     public void SetStatus(string text) => _source.Text = text;
 
     /// <summary>곡 제목/아티스트를 갱신한다. 곡 없으면 "재생 없음".</summary>
