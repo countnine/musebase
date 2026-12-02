@@ -77,10 +77,20 @@ public sealed class NowPlayingService : INowPlayingSource, IDisposable
     private static readonly TimeSpan BackwardTolerance = TimeSpan.FromSeconds(1.0);
 
     public TrackInfo? CurrentTrack { get; private set; }
+
+    /// <summary>
+    /// 지금 재생 중인 것이 광고(Spotify 광고 → 필러 MP3 재생 구간)인지. 이때 <see cref="CurrentTrack"/>은 null이다.
+    /// </summary>
+    public bool IsAdvertisement { get; private set; }
+
+    /// <summary>광고 직전까지 재생하던 곡. 광고 중 미니창이 이 곡을 계속 보여 준다.</summary>
+    public TrackInfo? LastTrack { get; private set; }
+
     public bool IsPlaying { get; private set; }
 
     public event Action<TrackInfo?>? TrackChanged;
     public event Action<bool>? IsPlayingChanged;
+    public event Action<bool>? AdvertisementChanged;
 
     public static async Task<NowPlayingService> CreateAsync()
     {
@@ -372,12 +382,35 @@ public sealed class NowPlayingService : INowPlayingSource, IDisposable
         }
     }
 
+    /// <summary>
+    /// 애플 뮤직 등은 SMTC 아티스트 칸에 "아티스트 — 앨범"을 한 문자열로 넣는다. 가사 검색이 맞으려면
+    /// 아티스트만 남겨야 하므로 구분 기호 뒤를 떼고, 앨범이 비어 있으면 그 자리를 앨범으로 쓴다.
+    /// </summary>
+    private static (string Artist, string Album) NormalizeArtistAlbum(string? artist, string? album)
+    {
+        artist ??= "";
+        album ??= "";
+
+        foreach (var separator in new[] { " — ", " – " })
+        {
+            var index = artist.IndexOf(separator, StringComparison.Ordinal);
+            if (index <= 0) continue;
+
+            var head = artist[..index].Trim();
+            var tail = artist[(index + separator.Length)..].Trim();
+            return (head, album.Length == 0 ? tail : album);
+        }
+
+        return (artist, album);
+    }
+
     private async Task RefreshTrackAsync()
     {
         Session? session;
         lock (_lock) session = _session;
 
         TrackInfo? track = null;
+        var isAd = false;
         if (session is not null)
         {
             try
@@ -385,19 +418,30 @@ public sealed class NowPlayingService : INowPlayingSource, IDisposable
                 var props = await session.TryGetMediaPropertiesAsync();
                 var timeline = session.GetTimelineProperties();
                 var duration = timeline.EndTime > TimeSpan.Zero ? timeline.EndTime : (TimeSpan?)null;
-                var artist = props.Artist ?? "";
-                var album = props.AlbumTitle ?? "";
+                var (artist, album) = NormalizeArtistAlbum(props.Artist, props.AlbumTitle);
 
                 // 광고 구간은 곡이 아니다 — 트랙을 만들지 않아 가사 검색·서버 조회가 아예 돌지 않는다.
                 // SMTC에는 광고 플래그·mediaId가 없으므로 실측 검증된 신호 ③(아티스트=Spotify +
                 // 앨범 비어 있음)만 본다. 판정 규칙은 Android와 같은 코드(Engine의 AdSignals)다.
-                if (!string.IsNullOrEmpty(props.Title) && !AdSignals.LooksLikeAd(artist, album))
-                    track = new TrackInfo(props.Title, artist, album, duration, session.SourceAppUserModelId);
+                // 제목이 빈 순간(곡 전환)은 광고로 보지 않는다.
+                if (!string.IsNullOrEmpty(props.Title))
+                {
+                    if (AdSignals.LooksLikeAd(artist, album)) isAd = true;
+                    else track = new TrackInfo(props.Title, artist, album, duration, session.SourceAppUserModelId);
+                }
             }
             catch
             {
                 // 세션이 사라지는 타이밍 레이스 — 트랙 없음으로 처리
             }
+        }
+
+        if (track is not null) LastTrack = track;
+
+        if (isAd != IsAdvertisement)
+        {
+            IsAdvertisement = isAd;
+            AdvertisementChanged?.Invoke(isAd);
         }
 
         if (!Equals(track, CurrentTrack))
