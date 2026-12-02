@@ -79,16 +79,22 @@ public sealed class EngineCheckBook
     }
 
     /// <summary>흔한 실패를 사람이 바로 손쓸 수 있는 말로 바꾼다.</summary>
-    private static string Explain(Exception e) => e is HttpRequestException { StatusCode: { } code }
-        ? (int)code switch
-        {
-            400 => "400 — 요청이 거절됐습니다(키 종류가 맞지 않거나 API가 꺼져 있을 수 있습니다)",
-            401 => "401 — 키가 틀렸거나 이 API용 키가 아닙니다",
-            402 => "402 — 잔액이 부족합니다(충전이 필요합니다)",
-            403 => "403 — 권한이 없습니다(키 제한사항·API 사용 설정을 확인하세요)",
-            429 => "429 — 요청이 너무 많습니다(잠시 후 다시)",
-            456 => "456 — 이번 달 한도를 다 썼습니다",
-            var n => $"HTTP {n}",
-        }
-        : e is TimeoutException ? "응답이 늦어 끊었습니다(타임아웃)" : e.Message;
+    private static string Explain(Exception e)
+    {
+        // 공급자가 준 이유(있으면)는 사람이 말한 설명 뒤에 붙인다 — 추측보다 실제 메시지가 먼저다.
+        var reason = e is ProviderHttpException p ? $" · {p.Detail}" : "";
+        return e is HttpRequestException { StatusCode: { } code }
+            ? (int)code switch
+            {
+                400 => "400 — 요청이 거절됐습니다(모델 이름·파라미터 확인)",
+                401 => "401 — 키가 틀렸거나 이 API용 키가 아닙니다",
+                402 => "402 — 잔액이 부족합니다(충전이 필요합니다)",
+                403 => "403 — 권한이 없습니다(키 제한사항·API 사용 설정을 확인하세요)",
+                404 => "404 — 모델이나 주소를 찾을 수 없습니다",
+                429 => "429 — 요청이 너무 많습니다(잠시 후 다시)",
+                456 => "456 — 이번 달 한도를 다 썼습니다",
+                var n => $"HTTP {n}",
+            } + reason
+            : e is TimeoutException ? "응답이 늦어 끊었습니다(타임아웃)" : e.Message;
+    }
 }

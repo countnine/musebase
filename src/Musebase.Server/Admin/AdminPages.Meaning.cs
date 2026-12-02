@@ -10,6 +10,7 @@ public static partial class AdminPages
     {
         ["gemini"] = "결제 없는 프로젝트의 키면 무료 티어(분·일 한도에서 429) · 결제가 붙으면 알리지 않고 과금 — ④의 월 상한으로 막습니다",
         ["openrouter"] = "토큰 과금 · 권장 모델 google/gemini-2.5-flash-lite(곡당 1원 미만)",
+        ["anthropic"] = "Claude 직결 · 토큰 과금(플랫폼 수수료 없음) · 모델은 claude-haiku-5-5처럼 정확한 이름",
     };
 
     /// <summary>
@@ -77,6 +78,8 @@ public static partial class AdminPages
                 + TextInput("geminiModel", "모델", card.GeminiModel, GeminiMeaningWriter.DefaultModel)),
             ("openrouter", "OpenRouter", KeyInput("openRouterKey", "OpenRouter 키", "sk-or-로 시작", card.OpenRouterKeyHint)
                 + TextInput("openRouterModel", "모델", card.OpenRouterModel, "google/gemini-2.5-flash-lite")),
+            ("anthropic", "Anthropic", KeyInput("anthropicKey", "Anthropic API 키", "sk-ant-로 시작", card.AnthropicKeyHint)
+                + TextInput("anthropicModel", "모델", card.AnthropicModel, AnthropicMeaningWriter.DefaultModel)),
         ];
         var keys = string.Concat(keyRows.Select(r =>
             $"<div class=\"keyrow k-{r.Engine}\"><div class=\"kname\">{Esc(r.Name)}</div>"

@@ -31,7 +31,10 @@ public sealed record MeaningOptions(
     // 기기가 올린 새 곡의 의미를 서버가 곧바로 만든다(가사 번역과 같은 흐름).
     bool AutoGenerate = true,
     // 자동 생성 월 상한(곡 수) — 사람이 누르지 않는 경로라 따로 묶는다.
-    int AutoMonthlyCap = 300)
+    int AutoMonthlyCap = 300,
+    // Anthropic(Claude 직결) — OpenRouter와 별개로 키와 모델을 가진다.
+    string? AnthropicApiKey = null,
+    string? AnthropicModel = null)
 {
     /// <summary>
     /// 소스 id. <b>기본값에 musixmatch는 없다</b> — 그 자료는 사람이 쓴 해설이 아니라
@@ -41,9 +44,10 @@ public sealed record MeaningOptions(
     public static readonly string[] DefaultSources = ["genius", "lastfm", "wikipedia"];
 
     /// <summary>
-    /// `MUSEBASE_MEANING_ENGINE`(gemini|openrouter|none, 기본 none),
+    /// `MUSEBASE_MEANING_ENGINE`(gemini|openrouter|anthropic|none, 기본 none),
     /// `MUSEBASE_MEANING_LANG`(기본 ko), `MUSEBASE_GEMINI_API_KEY` / `MUSEBASE_GEMINI_MODEL`,
     /// `MUSEBASE_OPENROUTER_API_KEY` / `MUSEBASE_OPENROUTER_MODEL`,
+    /// `MUSEBASE_ANTHROPIC_API_KEY` / `MUSEBASE_ANTHROPIC_MODEL`,
     /// `MUSEBASE_GENIUS_TOKEN`, `MUSEBASE_LASTFM_KEY`, `MUSEBASE_LASTFM_SECRET`,
     /// `MUSEBASE_MUSIXMATCH_KEY`,
     /// `MUSEBASE_SPOTIFY_CLIENT_ID` / `MUSEBASE_SPOTIFY_CLIENT_SECRET`(Spotify 라이브러리 동기화),
@@ -96,7 +100,9 @@ public sealed record MeaningOptions(
             Fallback: Env("MUSEBASE_MEANING_FALLBACK"),
             GeminiMonthlyCap: long.TryParse(Env("MUSEBASE_GEMINI_MONTHLY_CAP"), out var gc) ? Math.Max(0, gc) : 0,
             AutoGenerate: Env("MUSEBASE_MEANING_AUTO") != "0",
-            AutoMonthlyCap: int.TryParse(Env("MUSEBASE_MEANING_AUTO_MONTHLY_CAP"), out var ac) ? Math.Max(0, ac) : 300);
+            AutoMonthlyCap: int.TryParse(Env("MUSEBASE_MEANING_AUTO_MONTHLY_CAP"), out var ac) ? Math.Max(0, ac) : 300,
+            AnthropicApiKey: Env("MUSEBASE_ANTHROPIC_API_KEY"),
+            AnthropicModel: Env("MUSEBASE_ANTHROPIC_MODEL"));
     }
 
     /// <summary>설정 문자열 → 소스 id 목록. 알 수 없는 이름은 무시한다(오타로 서버가 죽지 않게).</summary>
@@ -140,6 +146,8 @@ public sealed record MeaningOptions(
             ? OpenRouterMeaningWriter.DefaultModel : OpenRouterModel!.Trim(),
         "gemini" => string.IsNullOrWhiteSpace(GeminiModel)
             ? GeminiMeaningWriter.DefaultModel : GeminiModel!.Trim(),
+        "anthropic" => string.IsNullOrWhiteSpace(AnthropicModel)
+            ? AnthropicMeaningWriter.DefaultModel : AnthropicModel!.Trim(),
         _ => "",
     };
 
@@ -148,6 +156,7 @@ public sealed record MeaningOptions(
     {
         "openrouter" => !string.IsNullOrWhiteSpace(OpenRouterApiKey),
         "gemini" => !string.IsNullOrWhiteSpace(GeminiApiKey),
+        "anthropic" => !string.IsNullOrWhiteSpace(AnthropicApiKey),
         _ => false,
     };
 
@@ -185,6 +194,8 @@ public sealed record MeaningOptions(
         GeminiModel = GeminiModel,
         OpenRouterApiKey = OpenRouterApiKey,
         OpenRouterModel = OpenRouterModel,
+        AnthropicApiKey = AnthropicApiKey,
+        AnthropicModel = AnthropicModel,
     };
 
     /// <summary>

@@ -133,7 +133,8 @@ public sealed class OpenRouterTranslator : ITranslator
             using var response = await _http.SendAsync(request, cts.Token).ConfigureAwait(false);
             // 상태 코드를 실어 올린다 — 폴백 체인이 456(한도)·401(키)을 구분해야 하는데,
             // 여기서 null로 삼키면 그 정보가 통째로 사라져 "아무 일도 안 일어난 것"과 같아진다.
-            response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode)
+                throw await ProviderHttpException.FromResponseAsync(response, cts.Token).ConfigureAwait(false);
 
             var body = await response.Content.ReadFromJsonAsync<ChatResponse>(Json, cts.Token).ConfigureAwait(false);
             var text = body?.Choices?.FirstOrDefault()?.Message?.Content;

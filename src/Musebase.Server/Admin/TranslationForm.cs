@@ -16,7 +16,8 @@ public sealed record TranslationForm(
     string? Engine, string? Lang,
     string? DeeplKey, string? GoogleKey, string? OpenRouterKey, string? OpenRouterModel,
     string? LibreEndpoint, string? LibreKey, string? MyMemoryEmail,
-    string? Fallback, bool? Auto)
+    string? Fallback, bool? Auto,
+    string? AnthropicKey = null, string? AnthropicModel = null)
 {
     public static TranslationForm Read(IFormCollection form)
     {
@@ -32,7 +33,9 @@ public sealed record TranslationForm(
             LibreKey: form["libreKey"].ToString(),
             MyMemoryEmail: form["myMemoryEmail"].ToString(),
             Fallback: submitted ? string.Join(",", form["fallback"].ToArray()) : null,
-            Auto: submitted ? form["auto"].ToString() == "1" : null);
+            Auto: submitted ? form["auto"].ToString() == "1" : null,
+            AnthropicKey: form["anthropicKey"].ToString(),
+            AnthropicModel: form["anthropicModel"].ToString());
     }
 
     /// <summary>새로 넣은 키 중 형식이 틀린 것 — (엔진, 이유).</summary>
@@ -40,6 +43,7 @@ public sealed record TranslationForm(
         new (string Engine, string? Key)[]
             {
                 ("deepl", DeeplKey), ("google", GoogleKey), ("openrouter", OpenRouterKey),
+                ("anthropic", AnthropicKey),
             }
             .Where(k => !string.IsNullOrWhiteSpace(k.Key))
             .Select(k => (k.Engine, Reason: TranslationOptions.KeyFormatProblem(k.Engine, k.Key!)))
@@ -60,6 +64,7 @@ public sealed record TranslationForm(
             DeeplKey = Bad("deepl") ? "" : DeeplKey,
             GoogleKey = Bad("google") ? "" : GoogleKey,
             OpenRouterKey = Bad("openrouter") ? "" : OpenRouterKey,
+            AnthropicKey = Bad("anthropic") ? "" : AnthropicKey,
         }, bad);
     }
 
@@ -78,6 +83,8 @@ public sealed record TranslationForm(
             GoogleApiKey = Pick(GoogleKey, current.GoogleApiKey),
             OpenRouterApiKey = Pick(OpenRouterKey, current.OpenRouterApiKey),
             OpenRouterModel = Pick(OpenRouterModel, current.OpenRouterModel),
+            AnthropicApiKey = Pick(AnthropicKey, current.AnthropicApiKey),
+            AnthropicModel = Pick(AnthropicModel, current.AnthropicModel),
             LibreEndpoint = Pick(LibreEndpoint, current.LibreEndpoint),
             LibreApiKey = Pick(LibreKey, current.LibreApiKey),
             MyMemoryEmail = Pick(MyMemoryEmail, current.MyMemoryEmail),
@@ -97,6 +104,7 @@ public sealed record TranslationForm(
         if (!string.IsNullOrWhiteSpace(DeeplKey)) engines.Add("deepl");
         if (!string.IsNullOrWhiteSpace(GoogleKey)) engines.Add("google");
         if (!string.IsNullOrWhiteSpace(OpenRouterKey)) engines.Add("openrouter");
+        if (!string.IsNullOrWhiteSpace(AnthropicKey)) engines.Add("anthropic");
         return engines
             .Where(e => TranslatorRegistry.Find(e) is { RequiresApiKey: true } || options.ChainIds.Contains(e))
             .Where(e => !string.Equals(e, "mymemory", StringComparison.OrdinalIgnoreCase))

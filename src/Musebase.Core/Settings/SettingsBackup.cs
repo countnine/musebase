@@ -52,12 +52,13 @@ public static class SettingsBackup
         string? GoogleApiKey = null,
         string? LibreTranslateApiKey = null,
         string? OpenRouterApiKey = null,
-        string? LyricsServerToken = null)
+        string? LyricsServerToken = null,
+        string? AnthropicApiKey = null)
     {
         public bool Any =>
             !string.IsNullOrEmpty(DeeplApiKey) || !string.IsNullOrEmpty(GoogleApiKey)
             || !string.IsNullOrEmpty(LibreTranslateApiKey) || !string.IsNullOrEmpty(OpenRouterApiKey)
-            || !string.IsNullOrEmpty(LyricsServerToken);
+            || !string.IsNullOrEmpty(LyricsServerToken) || !string.IsNullOrEmpty(AnthropicApiKey);
     }
 
     /// <summary>가져오기 결과 — 평문 설정과, 비밀번호로 풀어낸 비밀값(없으면 null).</summary>

@@ -7,6 +7,8 @@ public sealed record MeaningWriterOptions
     public string? GeminiModel { get; init; }
     public string? OpenRouterApiKey { get; init; }
     public string? OpenRouterModel { get; init; }
+    public string? AnthropicApiKey { get; init; }
+    public string? AnthropicModel { get; init; }
     public HttpClient? Http { get; init; }
 }
 
@@ -37,6 +39,11 @@ public static class MeaningWriterRegistry
             o => string.IsNullOrWhiteSpace(o.OpenRouterApiKey)
                 ? null
                 : new OpenRouterMeaningWriter(o.OpenRouterApiKey!, o.OpenRouterModel, o.Http)),
+
+        new("anthropic", "Anthropic Claude (API 키·모델 자유 선택)",
+            o => string.IsNullOrWhiteSpace(o.AnthropicApiKey)
+                ? null
+                : new AnthropicMeaningWriter(o.AnthropicApiKey!, o.AnthropicModel, o.Http)),
     };
 
     public static MeaningWriterDescriptor? Find(string id) =>

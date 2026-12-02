@@ -190,7 +190,7 @@ public class OpenRouterTranslatorTests
         var translator = new OpenRouterTranslator(
             "k", http: new HttpClient(new CapturingHandler(HttpStatusCode.PaymentRequired)));
 
-        var ex = await Assert.ThrowsAsync<HttpRequestException>(
+        var ex = await Assert.ThrowsAnyAsync<HttpRequestException>(
             () => translator.TranslateAsync(["a"], "KO"));
 
         Assert.Equal(HttpStatusCode.PaymentRequired, ex.StatusCode);

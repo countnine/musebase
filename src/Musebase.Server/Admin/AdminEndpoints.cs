@@ -685,7 +685,8 @@ public static class AdminEndpoints
             meaningSettings.Save(
                 engine: input.Engine, geminiKey: input.GeminiKey, geminiModel: input.GeminiModel,
                 openRouterKey: input.OpenRouterKey, openRouterModel: input.OpenRouterModel,
-                fallback: input.Fallback, auto: input.Auto, geminiCap: input.GeminiCap, autoCap: input.AutoCap);
+                fallback: input.Fallback, auto: input.Auto, geminiCap: input.GeminiCap, autoCap: input.AutoCap,
+                anthropicKey: input.AnthropicKey, anthropicModel: input.AnthropicModel);
 
             var now = MeaningOptionsNow();
             var checks = await meaningChecks.CheckAsync(now, input.EnginesToCheck(now), saved: true);
@@ -739,7 +740,8 @@ public static class AdminEndpoints
                 myMemoryEmail: input.MyMemoryEmail,
                 libreEndpoint: input.LibreEndpoint, libreKey: input.LibreKey,
                 openRouterKey: input.OpenRouterKey, openRouterModel: input.OpenRouterModel,
-                fallback: input.Fallback, auto: input.Auto);
+                fallback: input.Fallback, auto: input.Auto,
+                anthropicKey: input.AnthropicKey, anthropicModel: input.AnthropicModel);
 
             var now = TranslationNow();
             var checks = await engineChecks.CheckAsync(now, input.EnginesToCheck(now), saved: true);
