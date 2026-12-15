@@ -27,7 +27,7 @@ namespace Musebase.Core.Translation;
 /// </summary>
 public sealed class OpenRouterTranslator : ITranslator
 {
-    private const string Endpoint = "https://openrouter.ai/api/v1/chat/completions";
+    private static readonly string Endpoint = ProviderEndpoints.OpenRouterChat;
 
     /// <summary>모델을 안 고르면 이것 — 의미 생성 쪽과 같은 기본값(싸고 빠르다).</summary>
     public const string DefaultModel = "google/gemini-2.5-flash";

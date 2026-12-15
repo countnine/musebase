@@ -35,6 +35,10 @@ MUSEBASE_DB=/var/lib/musebase/lyrics.db
 # MUSEBASE_LASTFM_KEY=...
 # --- Last.fm 좋아요(선택) — 12절 참고 ---
 # MUSEBASE_LASTFM_SECRET=...         # 있어야 좋아요를 켜고 끌 수 있다(읽기는 KEY만으로 된다)
+# --- LLM 게이트웨이(선택) — 설정하면 제공자 대신 LiteLLM 으로 보낸다. 키는 게이트웨이의 가상 키를 쓴다 ---
+# MUSEBASE_ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+# MUSEBASE_OPENROUTER_BASE_URL=http://127.0.0.1:4000/v1
+# MUSEBASE_GEMINI_BASE_URL=http://127.0.0.1:4000/gemini/v1beta
 EOF
 sudo chmod 600 /etc/musebase/server.env     # 토큰 파일은 절대 저장소에 커밋하지 않는다
 ```

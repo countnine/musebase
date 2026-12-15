@@ -18,7 +18,7 @@ namespace Musebase.Core.Meaning;
 /// </summary>
 public sealed class OpenRouterMeaningWriter : IMeaningWriter
 {
-    private const string Endpoint = "https://openrouter.ai/api/v1/chat/completions";
+    private static readonly string Endpoint = ProviderEndpoints.OpenRouterChat;
 
     public const string DefaultModel = "google/gemini-2.5-flash";
 

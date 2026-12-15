@@ -28,7 +28,7 @@ public sealed class GeminiMeaningWriter : IMeaningWriter
     /// </summary>
     public const string DefaultModel = "gemini-3.5-flash-lite";
 
-    private const string BaseUrl = "https://generativelanguage.googleapis.com/v1beta/models";
+    private static readonly string BaseUrl = ProviderEndpoints.GeminiModels;
 
     private static readonly JsonSerializerOptions Json = new()
     {

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
+using Musebase.Core;
 using Musebase.Core.Meaning;
 
 namespace Musebase.Server;
@@ -30,6 +31,8 @@ public sealed class MeaningCheckBook
     public static string? KeyFormatProblem(string engine, string key)
     {
         var k = key.Trim();
+        if (k.Length > 0 && ProviderEndpoints.IsGatewayed(engine))
+            return null;
         return engine.ToLowerInvariant() switch
         {
             "gemini" when !Regex.IsMatch(k, @"^(AIza[0-9A-Za-z_\-]{35}|AQ\.[0-9A-Za-z_.\-]{30,})$") =>
