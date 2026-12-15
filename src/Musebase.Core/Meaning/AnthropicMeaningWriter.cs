@@ -13,7 +13,7 @@ namespace Musebase.Core.Meaning;
 /// </summary>
 public sealed class AnthropicMeaningWriter : IMeaningWriter
 {
-    private const string Endpoint = "https://api.anthropic.com/v1/messages";
+    private static readonly string Endpoint = ProviderEndpoints.AnthropicMessages;
     private const string ApiVersion = "2023-06-01";
 
     /// <summary>가장 싼 Claude 모델 — 요약 한 번에는 충분하다.</summary>

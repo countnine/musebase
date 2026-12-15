@@ -18,7 +18,7 @@ namespace Musebase.Core.Translation;
 /// </summary>
 public sealed class AnthropicTranslator : ITranslator
 {
-    private const string Endpoint = "https://api.anthropic.com/v1/messages";
+    private static readonly string Endpoint = ProviderEndpoints.AnthropicMessages;
     private const string ApiVersion = "2023-06-01";
 
     /// <summary>모델을 안 고르면 이것 — 빠르고 싸다(가사 한 묶음 번역에 충분하다).</summary>
