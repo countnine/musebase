@@ -1,3 +1,4 @@
+using Musebase.Core;
 using Musebase.Core.Meaning;
 using Musebase.Core.Translation;
 
@@ -165,6 +166,8 @@ public sealed record TranslationOptions(
     public static string? KeyFormatProblem(string engine, string key)
     {
         var k = key.Trim();
+        if (k.Length > 0 && ProviderEndpoints.IsGatewayed(engine))
+            return null;
         return engine.ToLowerInvariant() switch
         {
             "google" when !System.Text.RegularExpressions.Regex.IsMatch(k, "^AIza[0-9A-Za-z_-]{35}$") =>

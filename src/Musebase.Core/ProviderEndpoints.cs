@@ -21,6 +21,21 @@ public static class ProviderEndpoints
         Combine(Environment.GetEnvironmentVariable("MUSEBASE_GEMINI_BASE_URL"),
             "https://generativelanguage.googleapis.com/v1beta", "/models");
 
+    /// <summary>
+    /// 이 엔진의 요청이 게이트웨이로 가는가. 그때 키는 게이트웨이의 가상 키라서
+    /// 제공자별 키 형식 검사(<c>sk-ant-</c> 등)를 적용할 수 없다.
+    /// </summary>
+    public static bool IsGatewayed(string engine) => engine.ToLowerInvariant() switch
+    {
+        "anthropic" => IsSet("MUSEBASE_ANTHROPIC_BASE_URL"),
+        "openrouter" => IsSet("MUSEBASE_OPENROUTER_BASE_URL"),
+        "gemini" => IsSet("MUSEBASE_GEMINI_BASE_URL"),
+        _ => false,
+    };
+
+    private static bool IsSet(string name) =>
+        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name));
+
     public static string Combine(string? overrideBase, string defaultBase, string path) =>
         (string.IsNullOrWhiteSpace(overrideBase) ? defaultBase : overrideBase.Trim().TrimEnd('/')) + path;
 }
