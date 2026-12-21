@@ -1,0 +1,16 @@
+[Unit]
+Description=Duplicate review page (/admin/dupes, behind Caddy basic auth)
+After=network.target
+Requires=music-mount.service
+After=music-mount.service
+ConditionPathIsMountPoint=/srv/music
+
+[Service]
+Type=simple
+User=ubuntu
+ExecStart=/home/ubuntu/bpm-venv/bin/python /usr/local/sbin/music-review
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

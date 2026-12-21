@@ -10,3 +10,5 @@ docker-compose.yml text eol=lf
 # 서버로 그대로 복사돼 실행되는 확장자 없는/파이썬 스크립트도 LF
 tools/navidrome-ops/navidrome-mount-guard text eol=lf
 tools/navidrome-lrc/export_lrc.py text eol=lf
+tools/navidrome-ops/music-intake text eol=lf
+tools/navidrome-ops/music-review text eol=lf

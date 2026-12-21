@@ -1,0 +1,1309 @@
+#!/usr/bin/env python3
+"""음원 인입/감사 파이프라인 (oracle-a1).
+
+intake : /srv/inbox/incoming 의 flac을 mp3(LAME V0)로 변환(원본은 /srv/inbox/flac 보관) →
+         mp3를 검증 → 지문 식별(AcoustID) → 정식 발매 길이 대조 →
+         빈 태그 채움 → BPM → 커버 내장 → ReplayGain → /srv/music 이동 → navidrome 스캔.
+audit  : /srv/music 루트의 기존 단곡을 같은 기준으로 감사하고 duration-mismatch 를 표시/해제한 뒤
+         Playlists/Suspect.nsp 를 갱신한다.
+
+정식 기준(길이):
+  - MusicBrainz 발매본 트랙리스트 (AcoustID가 준 release 안의 같은 recording 길이)
+  - iTunes Search (키 불필요)
+  - Spotify Web API (SPOTIFY_CLIENT_ID/SECRET 이 설정된 경우에만 사용)
+  후보 중 파일 길이와 가장 가까운 값을 쓴다. 후보가 없으면 판정하지 않는다(unverified).
+  차이가 DUR_TOLERANCE 초를 넘으면 suspect.
+
+사용:  music-intake intake [--dry-run]
+       music-intake audit [--dry-run] [--limit N]
+설정:  /etc/music-intake.env  (600, 저장소에 두지 않는다)
+       ACOUSTID_KEY=...
+       SPOTIFY_CLIENT_ID=...   (선택)
+       SPOTIFY_CLIENT_SECRET=... (선택)
+"""
+import argparse
+import base64
+import csv
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import numpy as np
+from mutagen.easyid3 import EasyID3
+from mutagen.flac import FLAC
+from mutagen.id3 import APIC, COMM, ID3, TDOR, ID3NoHeaderError
+from mutagen.mp3 import MP3
+
+INBOX = "/srv/inbox"
+INCOMING = f"{INBOX}/incoming"
+REJECTED = f"{INBOX}/rejected"
+REVIEW = f"{INBOX}/review"
+FLAC_ARCHIVE = f"{INBOX}/flac"
+STATE = f"{INBOX}/.state"
+LIB = "/srv/music"
+PLAYLISTS = f"{LIB}/Playlists"
+DB_PATH = f"{STATE}/intake.sqlite"
+LOCK_PATH = f"{STATE}/lock"
+ENV_PATH = "/etc/music-intake.env"
+MIN_SECONDS = 15
+MATCH_SCORE = 0.8
+DUR_TOLERANCE = 3
+STABLE_SECONDS = 120
+SUSPECT_TAG = "duration-mismatch"
+OK_TAG = "duration-ok"  # 사람이 길이 불일치를 확인하고 정상으로 둔 곡. audit 이 건너뛴다
+DUP_DURATION_TOLERANCE = 10
+NOGAIN_NAME = "No Gain"
+METHOD = "ref-v3"
+SAMPLE_RATE = 22050
+ITUNES_DELAY = 3.2
+MB_DELAY = 1.1
+AC_DELAY = 0.4
+TAG_KEYS = ["title", "artist", "album", "albumartist", "date", "musicbrainz_trackid", "musicbrainz_albumid"]
+UA = "music-intake/1.0 (oracle-a1; contact: jay)"
+# FLAC → MP3: LAME VBR V0 (평균 220~260kbps, 투명 음질). 320 CBR보다 작고 들어서 구분되지 않는다.
+LAME_VBR_QUALITY = "0"
+MP3_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+# Vorbis comment → EasyID3 키. 여기 없는 키(코멘트, ReplayGain 등)는 옮기지 않는다.
+# 코멘트는 noshuffle/duration-mismatch 표시용이고, ReplayGain은 mp3로 다시 계산한다.
+FLAC_TAG_MAP = {
+    "title": "title", "artist": "artist", "album": "album",
+    "albumartist": "albumartist", "album artist": "albumartist", "album_artist": "albumartist",
+    "date": "date", "originaldate": "originaldate", "genre": "genre", "bpm": "bpm",
+    "composer": "composer", "isrc": "isrc", "label": "organization", "organization": "organization",
+    "musicbrainz_trackid": "musicbrainz_trackid", "musicbrainz_albumid": "musicbrainz_albumid",
+    "musicbrainz_artistid": "musicbrainz_artistid", "musicbrainz_albumartistid": "musicbrainz_albumartistid",
+    "musicbrainz_releasegroupid": "musicbrainz_releasegroupid",
+}
+
+
+def load_env():
+    env = {}
+    with open(ENV_PATH, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip()
+    if not env.get("ACOUSTID_KEY"):
+        raise SystemExit(f"ACOUSTID_KEY missing in {ENV_PATH}")
+    return env
+
+
+def http_json(url, data=None, headers=None, timeout=30):
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": UA, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+def open_db():
+    os.makedirs(STATE, exist_ok=True)
+    db = sqlite3.connect(DB_PATH)
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, mtime REAL, fphash TEXT, "
+        "duration REAL, mb_len REAL, score REAL, status TEXT)"
+    )
+    for col in ("method TEXT", "ref_sec REAL", "ref_src TEXT", "diff REAL"):
+        try:
+            db.execute(f"ALTER TABLE files ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass
+    db.execute("CREATE INDEX IF NOT EXISTS files_fphash ON files(fphash)")
+    return db
+
+
+def probe_duration(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+        capture_output=True, text=True, timeout=60, check=True,
+    )
+    return float(out.stdout.strip())
+
+
+def fingerprint(path):
+    out = subprocess.run(["fpcalc", "-json", path], capture_output=True, text=True, timeout=120, check=True)
+    data = json.loads(out.stdout)
+    return float(data["duration"]), data["fingerprint"]
+
+
+def acoustid_lookup(key, fp, duration):
+    body = urllib.parse.urlencode({
+        "client": key,
+        "meta": "recordings releases",
+        "duration": int(duration),
+        "fingerprint": fp,
+    }).encode()
+    data = http_json("https://api.acoustid.org/v2/lookup", data=body)
+    if data.get("status") != "ok":
+        raise RuntimeError(data.get("error", {}).get("message", "lookup failed"))
+    return data.get("results", [])
+
+
+def best_match(results, duration):
+    for res in sorted(results, key=lambda r: r.get("score", 0), reverse=True):
+        if res.get("score", 0) < MATCH_SCORE:
+            return None, None
+        for rec in res.get("recordings", []):
+            length = rec.get("duration")
+            if length is None or abs(length - duration) <= 10:
+                return res["score"], rec
+    return None, None
+
+
+def match_info(rec):
+    artists = ", ".join(a.get("name", "") for a in rec.get("artists", []))
+    info = {"title": rec.get("title", ""), "artist": artists, "musicbrainz_trackid": rec.get("id", "")}
+    releases = [r for r in rec.get("releases", []) if r.get("title")]
+    if releases:
+        rel = releases[0]
+        info["album"] = rel.get("title", "")
+        info["albumartist"] = ", ".join(a.get("name", "") for a in rel.get("artists", [])) or artists
+        info["musicbrainz_albumid"] = rel.get("id", "")
+        year = (rel.get("date") or {}).get("year")
+        if year:
+            info["date"] = str(year)
+    return info
+
+
+def norm(text):
+    text = re.sub(r"[\(\[].*?[\)\]]", "", text or "")
+    return re.sub(r"[^0-9a-z\uac00-\ud7a3]+", "", text.lower())
+
+
+def first_artist(text):
+    return norm(re.split(r",|&| feat\.| ft\.", text or "")[0])
+
+
+def same_artist(a, b):
+    fa, fb = first_artist(a), first_artist(b)
+    return bool(fa) and bool(fb) and (fa == fb or fa in fb or fb in fa)
+
+
+def mb_release_length(release_id, recording_id):
+    data = http_json(f"https://musicbrainz.org/ws/2/release/{release_id}?inc=recordings&fmt=json")
+    for medium in data.get("media", []):
+        for track in medium.get("tracks", []):
+            rec = track.get("recording") or {}
+            if rec.get("id") == recording_id and track.get("length"):
+                return track["length"] / 1000.0, data.get("title", "")
+    return None
+
+
+def same_album(a, b):
+    na, nb = norm(a), norm(b)
+    return bool(na) and bool(nb) and (na == nb or na in nb or nb in na)
+
+
+def itunes_candidates(artist, title, album):
+    if not album:
+        return []
+    term = urllib.parse.urlencode({"term": f"{artist} {title}", "entity": "song", "limit": 25})
+    time.sleep(ITUNES_DELAY)
+    data = http_json(f"https://itunes.apple.com/search?{term}")
+    out = []
+    for x in data.get("results", []):
+        if (norm(x.get("trackName")) == norm(title) and same_artist(x.get("artistName"), artist)
+                and same_album(x.get("collectionName"), album)):
+            out.append(("itunes", x["trackTimeMillis"] / 1000.0, x.get("collectionName", "")))
+    return out
+
+
+_spotify_token = {"value": None}
+
+
+def spotify_token(env):
+    if not (env.get("SPOTIFY_CLIENT_ID") and env.get("SPOTIFY_CLIENT_SECRET")):
+        return None
+    if _spotify_token["value"] is None:
+        cred = base64.b64encode(f"{env['SPOTIFY_CLIENT_ID']}:{env['SPOTIFY_CLIENT_SECRET']}".encode()).decode()
+        body = urllib.parse.urlencode({"grant_type": "client_credentials"}).encode()
+        data = http_json(
+            "https://accounts.spotify.com/api/token", data=body,
+            headers={"Authorization": f"Basic {cred}", "Content-Type": "application/x-www-form-urlencoded"},
+        )
+        _spotify_token["value"] = data["access_token"]
+    return _spotify_token["value"]
+
+
+def spotify_candidates(env, artist, title, album):
+    token = spotify_token(env)
+    if not token:
+        return []
+    q = urllib.parse.urlencode({"q": f'track:"{title}" artist:"{first_artist(artist)}"', "type": "track", "limit": 10})
+    data = http_json(f"https://api.spotify.com/v1/search?{q}", headers={"Authorization": f"Bearer {token}"})
+    out = []
+    for x in data.get("tracks", {}).get("items", []):
+        names = [a.get("name", "") for a in x.get("artists", [])]
+        album_name = x.get("album", {}).get("name", "")
+        if (norm(x.get("name")) == norm(title) and any(same_artist(n, artist) for n in names)
+                and same_album(album_name, album)):
+            out.append(("spotify", x["duration_ms"] / 1000.0, album_name))
+    return out
+
+
+def official_candidates(env, rec, title, artist, album=""):
+    cands = []
+    if rec:
+        for rel in rec.get("releases", [])[:3]:
+            time.sleep(MB_DELAY)
+            try:
+                found = mb_release_length(rel["id"], rec["id"])
+            except Exception:
+                found = None
+            if found:
+                cands.append(("musicbrainz", found[0], found[1]))
+        if cands:
+            return cands
+    if title and artist and album:
+        try:
+            cands += itunes_candidates(artist, title, album)
+        except Exception:
+            pass
+        try:
+            cands += spotify_candidates(env, artist, title, album)
+        except Exception:
+            pass
+    return cands
+
+
+def judge(file_dur, cands):
+    """반환: (status, ref_sec, ref_src, diff). 후보가 없으면 unverified."""
+    if not cands:
+        return "unverified", None, None, None
+    src, ref, _ = min(cands, key=lambda c: abs(file_dur - c[1]))
+    diff = file_dur - ref
+    status = "suspect" if abs(diff) > DUR_TOLERANCE else "ok"
+    return status, ref, src, diff
+
+
+def read_tags(path):
+    try:
+        return {k: v[0] for k, v in EasyID3(path).items() if v}
+    except ID3NoHeaderError:
+        return {}
+
+
+def open_easy(path):
+    try:
+        return EasyID3(path)
+    except ID3NoHeaderError:
+        audio = MP3(path)
+        audio.add_tags()
+        audio.save()
+        return EasyID3(path)
+
+
+def estimate_bpm(path):
+    import librosa
+
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", "30", "-t", "90", "-i", path,
+         "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "-"],
+        capture_output=True, timeout=180, check=True,
+    ).stdout
+    y = np.frombuffer(raw, dtype=np.float32)
+    if y.size < SAMPLE_RATE * 5:
+        raise RuntimeError("audio too short for bpm")
+    onset = librosa.onset.onset_strength(y=y, sr=SAMPLE_RATE)
+    tempo = librosa.feature.tempo(onset_envelope=onset, sr=SAMPLE_RATE)
+    return int(round(float(np.atleast_1d(tempo)[0])))
+
+
+def get_comment_text(id3):
+    return " ".join(str(t) for frame in id3.getall("COMM") for t in frame.text)
+
+
+def set_comment_text(path, text):
+    id3 = ID3(path)
+    id3.delall("COMM")
+    if text:
+        id3.add(COMM(encoding=3, lang="eng", desc="", text=text))
+    id3.save(path)
+
+
+def set_flag(path, token, on):
+    id3 = ID3(path)
+    existing = get_comment_text(id3)
+    parts = [p.strip() for p in existing.split(";") if p.strip()]
+    has = token in parts
+    if on and not has:
+        parts.append(token)
+    elif not on and has:
+        parts = [p for p in parts if p != token]
+    else:
+        return False
+    set_comment_text(path, "; ".join(parts))
+    return True
+
+
+def mark_suspect(path, on):
+    set_flag(path, SUSPECT_TAG, on)
+
+
+def has_flag(path, token):
+    try:
+        parts = [p.strip() for p in get_comment_text(ID3(path)).split(";")]
+    except ID3NoHeaderError:
+        return False
+    return token in parts
+
+
+def approve(paths):
+    """길이 불일치 표시를 떼고 duration-ok 를 붙인다. audit 이 다시 표시하지 않는다."""
+    changed = 0
+    for p in paths:
+        full = p if os.path.isabs(p) else os.path.join(LIB, p)
+        if not os.path.isfile(full):
+            print(f"not found: {p}", flush=True)
+            continue
+        mark_suspect(full, False)
+        set_flag(full, OK_TAG, True)
+        changed += 1
+    ok = run_scan()
+    print(f"approve changed={changed} scan={'ok' if ok else 'FAILED'}", flush=True)
+    return 0
+
+
+def fetch_cover(mbid, cache):
+    if mbid in cache:
+        return cache[mbid]
+    try:
+        req = urllib.request.Request(f"https://coverartarchive.org/release/{mbid}/front-500", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            cache[mbid] = (resp.read(), resp.headers.get_content_type())
+    except Exception:
+        cache[mbid] = (None, None)
+    return cache[mbid]
+
+
+def ensure_cover(path, mbid, cache):
+    if not mbid:
+        return
+    id3 = ID3(path)
+    if id3.getall("APIC"):
+        return
+    data, mime = fetch_cover(mbid, cache)
+    if not data:
+        return
+    id3.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=data))
+    id3.save(path)
+
+
+def safe(name):
+    return name.replace("/", "_").strip() or "Unknown"
+
+
+def unique(path):
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    n = 1
+    while os.path.exists(f"{base}.{n}{ext}"):
+        n += 1
+    return f"{base}.{n}{ext}"
+
+
+def mp3_sample_rate(rate):
+    if rate in MP3_RATES:
+        return rate
+    return 44100 if rate % 11025 == 0 else 48000
+
+
+def flac_easy_tags(flac):
+    vc = {k.lower(): [v for v in vals if v.strip()] for k, vals in flac.tags.items()} if flac.tags else {}
+    tags = {}
+    for key, values in vc.items():
+        dst = FLAC_TAG_MAP.get(key)
+        if dst and values and dst not in tags:
+            tags[dst] = values
+    vc = {k: v[0] for k, v in vc.items() if v}
+    for num, totals, dst in (("tracknumber", ("tracktotal", "totaltracks"), "tracknumber"),
+                             ("discnumber", ("disctotal", "totaldiscs"), "discnumber")):
+        n = vc.get(num, "").strip()
+        if not n:
+            continue
+        total = next((vc[t].strip() for t in totals if vc.get(t, "").strip()), "")
+        tags[dst] = [f"{n}/{total}" if total and "/" not in n else n]
+    return {k: v for k, v in tags.items() if v}
+
+
+def flac_to_mp3(src, dst):
+    """src(flac)를 dst(mp3)로 인코딩하고 태그·커버를 옮긴다. 임시 파일에 쓴 뒤 교체한다."""
+    flac = FLAC(src)
+    rate = mp3_sample_rate(flac.info.sample_rate)
+    tmp = os.path.join(os.path.dirname(dst), f".{os.path.basename(dst)}.tmp")
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", src, "-map", "0:a:0", "-map_metadata", "-1",
+           "-c:a", "libmp3lame", "-q:a", LAME_VBR_QUALITY, "-af", f"aresample={rate}:resampler=soxr"]
+    if flac.info.channels > 2:
+        cmd += ["-ac", "2"]
+    cmd += ["-f", "mp3", tmp]
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=True)
+        try:
+            id3 = ID3(tmp)
+        except ID3NoHeaderError:
+            id3 = ID3()
+        id3.save(tmp)
+        easy = EasyID3(tmp)
+        for key, values in flac_easy_tags(flac).items():
+            easy[key] = values
+        easy.save(tmp)
+        pics = sorted(flac.pictures, key=lambda p: p.type != 3)
+        if pics:
+            id3 = ID3(tmp)
+            id3.add(APIC(encoding=3, mime=pics[0].mime or "image/jpeg", type=3, desc="Cover", data=pics[0].data))
+            id3.save(tmp)
+        st = os.stat(src)
+        os.utime(tmp, (st.st_atime, st.st_mtime))  # 새 mp3가 '업로드 중'(120초)으로 보이지 않게
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return f"flac->mp3 V0 {flac.info.sample_rate}Hz/{flac.info.bits_per_sample}bit->{rate}Hz"
+
+
+def convert_flacs(dry):
+    """incoming 의 안정된 flac을 같은 자리에 mp3로 만들고, 원본은 FLAC_ARCHIVE 로 옮긴다.
+    변환된 mp3는 이후 일반 mp3 인입 흐름을 그대로 탄다. (rel, action, detail, dest) 목록을 돌려준다."""
+    rows = []
+    for root, dirs, files in os.walk(INCOMING):
+        dirs.sort()
+        for name in sorted(files):
+            if name.startswith(".") or not name.lower().endswith(".flac"):
+                continue
+            src = os.path.join(root, name)
+            rel = os.path.relpath(src, INCOMING)
+            if time.time() - os.path.getmtime(src) < STABLE_SECONDS:
+                continue
+            dst = os.path.splitext(src)[0] + ".mp3"
+            if os.path.exists(dst):
+                action, reason, _, dest = park(src, rel, REVIEW, f"conflict: {os.path.basename(dst)} already in incoming", dry)
+                rows.append((rel, action, reason, dest))
+                continue
+            if dry:
+                rows.append((rel, "dry-run", "flac->mp3 V0 (convert)", dst))
+                continue
+            try:
+                detail = flac_to_mp3(src, dst)
+            except subprocess.CalledProcessError as e:
+                action, reason, _, dest = park(src, rel, REJECTED, f"flac decode failed: {e.stderr.strip()[:200]}", dry)
+                rows.append((rel, action, reason, dest))
+                continue
+            except Exception as e:
+                action, reason, _, dest = park(src, rel, REJECTED, f"unreadable flac: {e}", dry)
+                rows.append((rel, action, reason, dest))
+                continue
+            archived = unique(os.path.join(FLAC_ARCHIVE, rel))
+            os.makedirs(os.path.dirname(archived), exist_ok=True)
+            os.replace(src, archived)
+            rows.append((rel, "converted", detail, dst))
+    return rows
+
+
+def park(src, rel, bucket, reason, dry):
+    dst = unique(os.path.join(bucket, rel))
+    if not dry:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        os.replace(src, dst)
+    action = "rejected" if bucket == REJECTED else "review"
+    return action, reason, "", "" if dry else dst
+
+
+def write_tags(path, meta, existing, override=None):
+    tags = open_easy(path)
+    for key in TAG_KEYS:
+        if meta.get(key) and not existing.get(key):
+            tags[key] = [meta[key]]
+    for key, value in (override or {}).items():
+        tags[key] = [value]
+    if not existing.get("bpm"):
+        tags["bpm"] = [str(estimate_bpm(path))]
+    tags.save(path)
+
+
+def process(src, rel, env, db, dry, covers, album_release=None):
+    if not src.lower().endswith(".mp3"):
+        return park(src, rel, REVIEW, "unsupported format", dry)
+    try:
+        duration = probe_duration(src)
+    except Exception:
+        return park(src, rel, REJECTED, "unreadable audio", dry)
+    if duration < MIN_SECONDS:
+        return park(src, rel, REJECTED, f"too short ({duration:.1f}s)", dry)
+    try:
+        fp_duration, fp = fingerprint(src)
+    except Exception as e:
+        return park(src, rel, REVIEW, f"fingerprint failed: {e}", dry)
+    fphash = hashlib.sha1(fp.encode()).hexdigest()
+    dup = db.execute("SELECT path FROM files WHERE fphash=? LIMIT 1", (fphash,)).fetchone()
+    dup_note = f" dup-of={dup[0]}" if dup else ""
+
+    existing = read_tags(src)
+    try:
+        results = acoustid_lookup(env["ACOUSTID_KEY"], fp, fp_duration)
+    except Exception as e:
+        return park(src, rel, REVIEW, f"lookup failed: {e}", dry)
+    time.sleep(AC_DELAY)
+    score, rec = best_match(results, fp_duration)
+    info = match_info(rec) if rec else {}
+    if rec is None and not (existing.get("title") and existing.get("artist")):
+        return park(src, rel, REVIEW, "no fingerprint match and tags incomplete", dry)
+    status = "acoustid" if rec else "tags"
+
+    meta = dict(existing)
+    for k, v in info.items():
+        if v and not meta.get(k):
+            meta[k] = v
+
+    album_mode = "/" in rel
+    release_info = None
+    if album_mode and album_release:
+        info["musicbrainz_albumid"] = album_release
+        meta["musicbrainz_albumid"] = album_release
+        try:
+            release_info = cached_release_tracks(album_release)
+        except Exception:
+            release_info = None
+        # 곡별 AcoustID 발매본(releases[0])의 앨범명·앨범아티스트·연도는 컴필레이션 등
+        # 다른 발매본일 수 있어 곡마다 갈린다. 투표로 정한 발매본의 값으로,
+        # 기존 태그가 비어 있을 때만 채운다(meta가 아닌 existing 기준).
+        voted = {"album": "", "albumartist": "", "date": ""}
+        if release_info:
+            year_match = re.match(r"\d{4}", release_info.get("date") or "")
+            voted = {
+                "album": release_info.get("title", ""),
+                "albumartist": release_info.get("albumartist", ""),
+                "date": year_match.group(0) if year_match else "",
+            }
+            for key, value in voted.items():
+                if value and not existing.get(key):
+                    meta[key] = value
+        if ((not existing.get("album") and not voted["album"])
+                or (not existing.get("albumartist") and not voted["albumartist"])):
+            return park(src, rel, REVIEW, "album release info unavailable", dry)
+    if album_mode:
+        album = meta.get("album") or os.path.basename(os.path.dirname(src))
+        albumartist = meta.get("albumartist") or meta.get("artist") or "Unknown Artist"
+        meta["album"] = album
+        dest_dir = os.path.join(LIB, safe(albumartist), safe(album))
+    else:
+        dest_dir = LIB
+    dest = os.path.join(dest_dir, os.path.basename(src))
+    if os.path.exists(dest):
+        return park(src, rel, REVIEW, f"conflict: {dest}", dry)
+
+    ref_status, ref_sec, ref_src, diff = "skipped", None, None, None
+    if not album_mode:
+        cands = official_candidates(env, rec, meta.get("title"), meta.get("artist"), meta.get("album"))
+        ref_status, ref_sec, ref_src, diff = judge(duration, cands)
+
+    detail = f"{status} title={meta.get('title', '')} artist={meta.get('artist', '')} ref={ref_status}{dup_note}"
+    if dry:
+        return "dry-run", detail, score or "", dest
+
+    override = {"musicbrainz_albumid": album_release} if (album_mode and album_release) else None
+    write_tags(src, meta, existing, override)
+    if album_mode and album_release:
+        apply_positions(src, release_info, meta.get("musicbrainz_trackid"), meta.get("title"))
+        apply_extras(src, release_info)
+    if not album_mode and ref_status != "skipped":
+        mark_suspect(src, ref_status == "suspect")
+    ensure_cover(src, info.get("musicbrainz_albumid"), covers)
+
+    os.makedirs(dest_dir, exist_ok=True)
+    shutil.move(src, dest)  # LIB는 객체 저장소(R2) 마운트라 rename(os.replace)은 EXDEV로 실패한다
+    db.execute(
+        "INSERT OR REPLACE INTO files (path, mtime, fphash, duration, mb_len, score, status, method, ref_sec, ref_src, diff) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (dest, os.path.getmtime(dest), fphash, duration, None, score or 0, "library",
+         METHOD, ref_sec, ref_src, diff),
+    )
+    db.commit()
+    return "moved", detail, score or "", dest
+
+
+def mb_release_tracks(release_id):
+    data = None
+    for attempt in range(4):
+        time.sleep(MB_DELAY + 4 * attempt)
+        try:
+            data = http_json(f"https://musicbrainz.org/ws/2/release/{release_id}?inc=recordings+release-groups+tags+artists&fmt=json")
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 503:
+                raise
+    if data is None:
+        return None
+    titles, tracks = [], []
+    media = data.get("media", [])
+    for medium in media:
+        medium_tracks = medium.get("tracks", [])
+        for track in medium_tracks:
+            titles.append(track.get("title", ""))
+            tracks.append({
+                "title": track.get("title", ""),
+                "rec_id": (track.get("recording") or {}).get("id"),
+                "pos": track.get("position") or track.get("number"),
+                "medium": medium.get("position", 1),
+                "medium_tracks": len(medium_tracks),
+                "media_count": len(media),
+            })
+    rg = data.get("release-group") or {}
+    albumartist = "".join(
+        ((c.get("name") or (c.get("artist") or {}).get("name") or "") + (c.get("joinphrase") or ""))
+        if isinstance(c, dict) else str(c)
+        for c in data.get("artist-credit") or []
+    ).strip()
+    tag_pool = rg.get("tags") or data.get("tags") or []
+    genres = [
+        t["name"] for t in sorted(tag_pool, key=lambda t: -t.get("count", 0))
+        if t.get("count", 0) >= 2 and not re.fullmatch(r"\d{2,4}s", t.get("name", ""))
+    ][:3]
+    return {
+        "title": data.get("title", ""),
+        "albumartist": albumartist,
+        "date": data.get("date", ""),
+        "first_date": rg.get("first-release-date", ""),
+        "genres": genres,
+        "titles": titles,
+        "tracks": tracks,
+    }
+
+
+_release_cache = {}
+
+
+def cached_release_tracks(release_id):
+    if release_id not in _release_cache:
+        _release_cache[release_id] = mb_release_tracks(release_id)
+    return _release_cache[release_id]
+
+
+def position_for(info, rec_id, title):
+    if not info:
+        return None
+    target = None
+    if rec_id:
+        target = next((t for t in info["tracks"] if t["rec_id"] == rec_id), None)
+    if target is None and norm(title):
+        target = next((t for t in info["tracks"] if norm(t["title"]) == norm(title)), None)
+    if target is None or not target["pos"]:
+        return None
+    return target
+
+
+def apply_positions(path, info, rec_id, title):
+    target = position_for(info, rec_id, title)
+    if target is None:
+        return False
+    tags = open_easy(path)
+    changed = False
+    if not tags.get("tracknumber"):
+        tags["tracknumber"] = [f"{target['pos']}/{target['medium_tracks']}"]
+        changed = True
+    if not tags.get("discnumber"):
+        tags["discnumber"] = [f"{target['medium']}/{target['media_count']}" if target["media_count"] > 1 else "1"]
+        changed = True
+    if changed:
+        tags.save(path)
+    return changed
+
+
+def apply_extras(path, info):
+    if not info:
+        return False
+    changed = False
+    tags = open_easy(path)
+    if info.get("genres") and not tags.get("genre"):
+        tags["genre"] = info["genres"]
+        changed = True
+    if changed:
+        tags.save(path)
+    id3 = ID3(path)
+    if info.get("first_date") and not id3.getall("TDOR"):
+        id3.add(TDOR(encoding=3, text=info["first_date"]))
+        id3.save(path)
+        changed = True
+    return changed
+
+
+NOSHUFFLE_TAG = "noshuffle"
+
+
+def write_shuffle_playlist():
+    body = {"name": "Shuffle", "all": [{"notContains": {"comment": NOSHUFFLE_TAG}}], "sort": "random"}
+    os.makedirs(PLAYLISTS, exist_ok=True)
+    tmp = f"{PLAYLISTS}/.Shuffle.nsp.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(body, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, f"{PLAYLISTS}/Shuffle.nsp")
+
+
+def compute_gain(paths):
+    full = []
+    for p in paths:
+        f = os.path.normpath(p if os.path.isabs(p) else os.path.join(LIB, p))
+        if f.startswith(LIB + os.sep) and os.path.isfile(f):
+            full.append(f)
+    if not full:
+        print("no files", flush=True)
+        return 1
+    res = subprocess.run(["rsgain", "custom", "-s", "i", "-q", *full], capture_output=True, text=True)
+    build_duplicates()
+    ok = run_scan()
+    print(f"gain: files={len(full)} rsgain={'ok' if res.returncode == 0 else 'FAILED'} scan={'ok' if ok else 'FAILED'}", flush=True)
+    return 0 if res.returncode == 0 else 1
+
+
+def noshuffle(on, paths):
+    changed = 0
+    for p in paths:
+        full = p if os.path.isabs(p) else os.path.join(LIB, p)
+        if not os.path.isfile(full):
+            print(f"not found: {p}", flush=True)
+            continue
+        if set_flag(full, NOSHUFFLE_TAG, on):
+            changed += 1
+    write_shuffle_playlist()
+    ok = run_scan()
+    print(f"noshuffle={'on' if on else 'off'} changed={changed} scan={'ok' if ok else 'FAILED'}", flush=True)
+    return 0
+
+
+def fill_positions(folder, dry):
+    files = sorted(
+        os.path.join(folder, n) for n in os.listdir(folder)
+        if n.lower().endswith(".mp3") and os.path.isfile(os.path.join(folder, n))
+    )
+    tags = read_tags(files[0])
+    release_id = tags.get("musicbrainz_albumid")
+    if not release_id:
+        raise SystemExit("no musicbrainz_albumid in folder")
+    info = cached_release_tracks(release_id)
+    if not info:
+        raise SystemExit("release tracklist unavailable")
+    applied = 0
+    for path in files:
+        t = read_tags(path)
+        target = position_for(info, t.get("musicbrainz_trackid"), t.get("title"))
+        if target is None:
+            print(f"no position: {os.path.basename(path)}", flush=True)
+            continue
+        if dry:
+            print(f"{target['pos']}/{target['medium_tracks']} disc {target['medium']}/{target['media_count']} <- {os.path.basename(path)}", flush=True)
+            continue
+        if apply_positions(path, info, t.get("musicbrainz_trackid"), t.get("title")):
+            applied += 1
+        apply_extras(path, info)
+    print(f"release={release_id} files={len(files)} tagged={applied} genres={info['genres']} first_date={info['first_date']}", flush=True)
+    return 0
+
+
+def release_votes(env, paths):
+    votes, titles = {}, {}
+    file_titles = []
+    for path in paths:
+        duration, fp = fingerprint(path)
+        results = acoustid_lookup(env["ACOUSTID_KEY"], fp, duration)
+        time.sleep(AC_DELAY)
+        score, rec = best_match(results, duration)
+        file_titles.append(norm(read_tags(path).get("title", "")) or norm(rec.get("title", "") if rec else ""))
+        if not rec:
+            continue
+        for rel in rec.get("releases", []):
+            votes[rel["id"]] = votes.get(rel["id"], 0) + 1
+            titles[rel["id"]] = rel.get("title", "")
+    ranked = []
+    for rid, count in sorted(votes.items(), key=lambda kv: -kv[1])[:8]:
+        info = mb_release_tracks(rid)
+        if info is None:
+            continue
+        track_norms = {norm(t) for t in info["titles"]}
+        matched = sum(1 for t in file_titles if t and t in track_norms)
+        score = (matched, -abs(len(info["titles"]) - len(paths)), count)
+        ranked.append((score, rid, info))
+    if not ranked:
+        return None, votes, titles
+    top = max(s for s, _, _ in ranked)
+    tied = [r for r in ranked if r[0] == top]
+    best = min(tied, key=lambda r: r[2]["date"] or "9999")
+    for score, rid, info in sorted(ranked, key=lambda r: r[0], reverse=True):
+        print(f"score={score} date={info['date']} tracks={len(info['titles'])} release={rid} title={info['title']}", flush=True)
+    return best[1], votes, titles
+
+
+def relabel(folder, dry):
+    env = load_env()
+    files = sorted(
+        os.path.join(folder, n) for n in os.listdir(folder)
+        if n.lower().endswith(".mp3") and os.path.isfile(os.path.join(folder, n))
+    )
+    winner, votes, titles = release_votes(env, files)
+    for rid, count in sorted(votes.items(), key=lambda kv: -kv[1])[:5]:
+        print(f"votes={count} release={rid} title={titles.get(rid, '')}", flush=True)
+    print(f"winner={winner} files={len(files)}", flush=True)
+    if not winner or dry:
+        return 0
+    for path in files:
+        tags = open_easy(path)
+        tags["musicbrainz_albumid"] = [winner]
+        tags.save(path)
+    ok = run_scan()
+    print(f"relabeled={len(files)} scan={'ok' if ok else 'FAILED'}", flush=True)
+    return 0
+
+
+def run_scan():
+    res = subprocess.run(
+        ["sudo", "-n", "/usr/bin/docker", "exec", "navidrome", "navidrome", "scan"],
+        capture_output=True, text=True,
+    )
+    return res.returncode == 0
+
+
+def run_rsgain(moved):
+    singles = [d for d, album in moved if not album]
+    albums = {}
+    for dst, album in moved:
+        if album:
+            albums.setdefault(os.path.dirname(dst), []).append(dst)
+    if singles:
+        subprocess.run(["rsgain", "custom", "-S", "-s", "i", "-q", *singles], check=False)
+    for files in albums.values():
+        subprocess.run(["rsgain", "custom", "-a", "-s", "i", "-q", *files], check=False)
+
+
+def intake(dry):
+    env = load_env()
+    db = open_db()
+    os.makedirs(INCOMING, exist_ok=True)
+    for d in (REJECTED, REVIEW, FLAC_ARCHIVE):
+        os.makedirs(d, exist_ok=True)
+    converted = convert_flacs(dry)
+    covers = {}
+    moved = []
+    counts = {}
+    album_release = {}
+    album_dirs = {}
+    for root, dirs, files in os.walk(INCOMING):
+        if root == INCOMING:
+            continue
+        ready = [
+            os.path.join(root, n) for n in files
+            if n.lower().endswith(".mp3") and not n.startswith(".")
+            and time.time() - os.path.getmtime(os.path.join(root, n)) >= STABLE_SECONDS
+        ]
+        if ready:
+            album_dirs[root] = ready
+    for root, paths in album_dirs.items():
+        try:
+            winner, _, _ = release_votes(env, sorted(paths))
+        except Exception as e:
+            print(f"album release vote failed for {root}: {e}", flush=True)
+            winner = None
+        album_release[root] = winner
+        print(f"album {os.path.relpath(root, INCOMING)}: release={winner}", flush=True)
+    log_path = f"{STATE}/intake-{datetime.date.today():%Y-%m}.csv"
+    with open(log_path, "a", newline="", encoding="utf-8") as logfh:
+        log = csv.writer(logfh)
+        for rel, action, detail, dest in converted:
+            key = "convert" if action == "dry-run" else action
+            counts[key] = counts.get(key, 0) + 1
+            now = datetime.datetime.now().isoformat(timespec="seconds")
+            log.writerow([now, rel, action, detail, "", dest])
+            logfh.flush()
+            print(f"{action}: {rel} | {detail}", flush=True)
+        for root, dirs, files in os.walk(INCOMING):
+            dirs.sort()
+            for name in sorted(files):
+                if name.startswith(".") or name.lower().endswith((".part", ".tmp", ".crdownload")):
+                    continue
+                if dry and name.lower().endswith(".flac"):
+                    continue  # 위에서 변환 예정으로 보고했다
+                src = os.path.join(root, name)
+                rel = os.path.relpath(src, INCOMING)
+                if time.time() - os.path.getmtime(src) < STABLE_SECONDS:
+                    counts["pending"] = counts.get("pending", 0) + 1
+                    continue
+                try:
+                    action, detail, score, dest = process(
+                        src, rel, env, db, dry, covers, album_release.get(root) if "/" in rel else None
+                    )
+                except Exception as e:
+                    action, detail, score, dest = park(src, rel, REVIEW, f"error: {e}", dry)
+                counts[action] = counts.get(action, 0) + 1
+                if action == "moved":
+                    moved.append((dest, "/" in rel))
+                now = datetime.datetime.now().isoformat(timespec="seconds")
+                log.writerow([now, rel, action, detail, score, dest])
+                logfh.flush()
+                print(f"{action}: {rel} | {detail}", flush=True)
+
+    if not dry:
+        for root, dirs, files in os.walk(INCOMING, topdown=False):
+            if root != INCOMING and not os.listdir(root):
+                os.rmdir(root)
+    if moved and not dry:
+        run_rsgain(moved)
+        build_duplicates()
+        ok = run_scan()
+        print(f"scan: {'ok' if ok else 'FAILED'}", flush=True)
+    print("summary: " + (" ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing"), flush=True)
+    return 0
+
+
+def write_suspect_playlist():
+    body = {"name": "Suspect", "all": [{"contains": {"comment": SUSPECT_TAG}}]}
+    os.makedirs(PLAYLISTS, exist_ok=True)
+    tmp = f"{PLAYLISTS}/.Suspect.nsp.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(body, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, f"{PLAYLISTS}/Suspect.nsp")
+
+
+def library_mp3s():
+    for root, dirs, files in os.walk(LIB):
+        dirs[:] = [d for d in dirs if d != "Playlists" and not d.startswith(".")]
+        for name in files:
+            if name.lower().endswith(".mp3"):
+                yield os.path.join(root, name)
+
+
+def build_duplicates(full=False):
+    # 태그 캐시: 파일 크기+수정시각이 같으면 R2에서 다시 읽지 않는다(바뀐 파일만 읽음).
+    # full=True 이면 캐시를 무시하고 전부 다시 읽는다.
+    cache_path = f"{STATE}/dup-tags.json"
+    old_cache = {}
+    if not full:
+        try:
+            with open(cache_path, encoding="utf-8") as fh:
+                old_cache = json.load(fh)
+        except (FileNotFoundError, ValueError):
+            old_cache = {}
+    new_cache = {}
+    read_n = 0
+    entries = []
+    for path in sorted(library_mp3s()):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        sig = [st.st_size, int(st.st_mtime)]
+        hit = old_cache.get(path)
+        if hit and hit.get("sig") == sig:
+            dur, tags, suspect, has_gain = hit["dur"], hit["tags"], hit["suspect"], hit["has_gain"]
+        else:
+            try:
+                dur = MP3(path).info.length
+            except Exception:
+                continue
+            tags = read_tags(path)
+            try:
+                id3 = ID3(path)
+                comment_parts = [p.strip() for p in get_comment_text(id3).split(";")]
+                # 태그 이름은 대소문자가 섞여 있다(원본 파일의 소문자 replaygain_track_gain 등)
+                has_gain = any(k.upper().startswith("TXXX:REPLAYGAIN_TRACK_GAIN") for k in id3.keys())
+            except ID3NoHeaderError:
+                comment_parts = []
+                has_gain = False
+            suspect = SUSPECT_TAG in comment_parts
+            read_n += 1
+        new_cache[path] = {"sig": sig, "dur": dur, "tags": tags, "suspect": suspect, "has_gain": has_gain}
+        entries.append({
+            "path": path,
+            "dur": dur,
+            "rec": tags.get("musicbrainz_trackid", ""),
+            "title": norm(tags.get("title", "")),
+            "artist": first_artist(tags.get("artist", "")),
+            "tags": tags,
+            "suspect": suspect,
+            "has_gain": has_gain,
+        })
+    cache_tmp = cache_path + ".tmp"
+    with open(cache_tmp, "w", encoding="utf-8") as fh:
+        json.dump(new_cache, fh, ensure_ascii=False)
+    os.replace(cache_tmp, cache_path)
+    print(f"tags: read={read_n} cached={len(entries) - read_n} full={full}", flush=True)
+    parent = list(range(len(entries)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a, b):
+        parent[find(a)] = find(b)
+
+    by_rec = {}
+    by_title = {}
+    for i, e in enumerate(entries):
+        if e["rec"]:
+            by_rec.setdefault(e["rec"], []).append(i)
+        if e["title"] and e["artist"]:
+            by_title.setdefault((e["title"], e["artist"]), []).append(i)
+    for idxs in by_rec.values():
+        for j in idxs[1:]:
+            union(idxs[0], j)
+    for idxs in by_title.values():
+        for a in range(len(idxs)):
+            for b in range(a + 1, len(idxs)):
+                i, j = idxs[a], idxs[b]
+                # 제목·아티스트가 같으면 길이와 무관하게 후보로 올린다(버전 차이는 사람이 검토).
+                union(i, j)
+    groups = {}
+    for i in range(len(entries)):
+        groups.setdefault(find(i), []).append(i)
+    dup_groups = sorted(
+        (sorted(g, key=lambda i: entries[i]["path"]) for g in groups.values() if len(g) > 1),
+        key=lambda g: entries[g[0]]["path"],
+    )
+
+    acoustid_key = load_env()["ACOUSTID_KEY"] if dup_groups else ""
+    dup_members = {i for g in dup_groups for i in g}
+    album_counts = {}
+    for e in entries:
+        key = norm(e["tags"].get("album", ""))
+        if key:
+            album_counts[key] = album_counts.get(key, 0) + 1
+
+    lines = ["#EXTM3U", "#PLAYLIST:Duplicates"]
+    review = []
+    for g in dup_groups:
+        review_group = []
+        for i in g:
+            e = entries[i]
+            lines.append(f"#EXTINF:{int(e['dur'])},{e['tags'].get('artist', '')} - {e['tags'].get('title', '')}")
+            lines.append(os.path.relpath(e["path"], PLAYLISTS))
+            review_group.append({
+                "rel": os.path.relpath(e["path"], LIB),
+                "title": e["tags"].get("title", ""),
+                "artist": e["tags"].get("artist", ""),
+                "album": e["tags"].get("album", ""),
+                "album_type": album_type_for(e["path"], e["tags"].get("musicbrainz_albumid", ""), acoustid_key),
+                "album_tracks": album_counts.get(norm(e["tags"].get("album", "")), 0),
+                "in_folder": os.path.dirname(e["path"]) != LIB,
+                "dur": e["dur"],
+                "bitrate": MP3(e["path"]).info.bitrate // 1000,
+                "size_mb": os.path.getsize(e["path"]) / 1048576,
+            })
+        review.append(review_group)
+    os.makedirs(PLAYLISTS, exist_ok=True)
+    tmp = f"{PLAYLISTS}/.Duplicates.m3u.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.replace(tmp, f"{PLAYLISTS}/Duplicates.m3u")
+
+    nogain = [e for e in entries if not e["has_gain"]]
+    gain_lines = ["#EXTM3U", f"#PLAYLIST:{NOGAIN_NAME}"]
+    for e in sorted(nogain, key=lambda e: e["path"]):
+        gain_lines.append(f"#EXTINF:{int(e['dur'])},{e['tags'].get('artist', '')} - {e['tags'].get('title', '')}")
+        gain_lines.append(os.path.relpath(e["path"], PLAYLISTS))
+    tmp = f"{PLAYLISTS}/.{NOGAIN_NAME}.m3u.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(gain_lines) + "\n")
+    os.replace(tmp, f"{PLAYLISTS}/{NOGAIN_NAME}.m3u")
+    print(f"nogain: {len(nogain)}", flush=True)
+    json_tmp = f"{STATE}/.duplicates.json.tmp"
+    with open(json_tmp, "w", encoding="utf-8") as fh:
+        json.dump(review, fh, ensure_ascii=False)
+    os.replace(json_tmp, f"{STATE}/duplicates.json")
+    files_total = sum(len(g) for g in dup_groups)
+    print(f"duplicates: groups={len(dup_groups)} files={files_total}", flush=True)
+    return len(dup_groups)
+
+
+_path_type_cache = {}
+
+
+def album_type_for(path, release_id, key):
+    if release_id:
+        return release_type(release_id)
+    if not _path_type_cache:
+        try:
+            with open(f"{STATE}/path-types.json", encoding="utf-8") as fh:
+                _path_type_cache.update(json.load(fh))
+        except FileNotFoundError:
+            pass
+    mtime = os.path.getmtime(path)
+    cached = _path_type_cache.get(path)
+    if cached and cached.get("mtime") == mtime:
+        return cached["kind"]
+    try:
+        duration, fp = fingerprint(path)
+        results = acoustid_lookup(key, fp, duration)
+        time.sleep(AC_DELAY)
+        _, rec = best_match(results, duration)
+    except Exception:
+        return ""
+    kind = ""
+    if rec:
+        for rel in rec.get("releases", [])[:3]:
+            kind = release_type(rel.get("id", ""))
+            if kind:
+                break
+    if kind:
+        _path_type_cache[path] = {"mtime": mtime, "kind": kind}
+        with open(f"{STATE}/path-types.json", "w", encoding="utf-8") as fh:
+            json.dump(_path_type_cache, fh, ensure_ascii=False)
+    return kind
+
+
+_rg_cache = {}
+
+
+def release_type(release_id):
+    if not release_id:
+        return ""
+    if not _rg_cache:
+        try:
+            with open(f"{STATE}/rg-cache.json", encoding="utf-8") as fh:
+                _rg_cache.update(json.load(fh))
+        except FileNotFoundError:
+            pass
+    if release_id in _rg_cache:
+        return _rg_cache[release_id]
+    result = ""
+    try:
+        time.sleep(MB_DELAY)
+        data = http_json(f"https://musicbrainz.org/ws/2/release/{release_id}?inc=release-groups&fmt=json")
+        rg = data.get("release-group") or {}
+        types = [rg.get("primary-type", "")] + rg.get("secondary-types", [])
+        result = "+".join(t for t in types if t)
+    except Exception:
+        return ""
+    _rg_cache[release_id] = result
+    with open(f"{STATE}/rg-cache.json", "w", encoding="utf-8") as fh:
+        json.dump(_rg_cache, fh, ensure_ascii=False)
+    return result
+
+
+def audit(dry, limit):
+    env = load_env()
+    db = open_db()
+    names = sorted(
+        n for n in os.listdir(LIB)
+        if n.lower().endswith(".mp3") and os.path.isfile(os.path.join(LIB, n))
+    )
+    if limit:
+        names = names[:limit]
+    counts = {}
+    log_path = f"{STATE}/audit-{datetime.date.today():%Y%m%d}.csv"
+    with open(log_path, "w", newline="", encoding="utf-8") as logfh:
+        log = csv.writer(logfh)
+        log.writerow(["file", "status", "file_sec", "ref_sec", "ref_src", "diff"])
+        for n in names:
+            path = os.path.join(LIB, n)
+            mtime = os.path.getmtime(path)
+            cached = db.execute("SELECT mtime, method FROM files WHERE path=?", (path,)).fetchone()
+            if cached and abs(cached[0] - mtime) < 1 and cached[1] == METHOD:
+                counts["cached"] = counts.get("cached", 0) + 1
+                continue
+            if has_flag(path, OK_TAG):
+                counts["approved"] = counts.get("approved", 0) + 1
+                continue
+            try:
+                duration, fp = fingerprint(path)
+                fphash = hashlib.sha1(fp.encode()).hexdigest()
+                results = acoustid_lookup(env["ACOUSTID_KEY"], fp, duration)
+                time.sleep(AC_DELAY)
+                score, rec = best_match(results, duration)
+                tags = read_tags(path)
+                if rec:
+                    info = match_info(rec)
+                    title, artist, album = info.get("title", ""), info.get("artist", ""), info.get("album", "")
+                else:
+                    title, artist, album = tags.get("title", ""), tags.get("artist", ""), tags.get("album", "")
+                album = album or tags.get("album", "")
+                cands = official_candidates(env, rec, title, artist, album)
+                status, ref_sec, ref_src, diff = judge(duration, cands)
+            except Exception as e:
+                log.writerow([n, f"error: {e}", "", "", "", ""])
+                counts["error"] = counts.get("error", 0) + 1
+                continue
+            if not dry:
+                mark_suspect(path, status == "suspect")
+                mtime = os.path.getmtime(path)
+                db.execute(
+                    "INSERT OR REPLACE INTO files (path, mtime, fphash, duration, mb_len, score, status, method, ref_sec, ref_src, diff) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (path, mtime, fphash, duration, None, score or 0, status, METHOD, ref_sec, ref_src, diff),
+                )
+                db.commit()
+            counts[status] = counts.get(status, 0) + 1
+            log.writerow([n, status, f"{duration:.1f}", "" if ref_sec is None else f"{ref_sec:.1f}",
+                          ref_src or "", "" if diff is None else f"{diff:+.1f}"])
+            logfh.flush()
+    if not dry:
+        write_suspect_playlist()
+        build_duplicates()
+        run_scan()
+    print("summary: " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())), flush=True)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_in = sub.add_parser("intake")
+    p_in.add_argument("--dry-run", action="store_true")
+    p_au = sub.add_parser("audit")
+    p_au.add_argument("--dry-run", action="store_true")
+    p_au.add_argument("--limit", type=int, default=0)
+    p_re = sub.add_parser("relabel")
+    p_re.add_argument("folder")
+    p_re.add_argument("--dry-run", action="store_true")
+    p_du = sub.add_parser("dupes")
+    p_du.add_argument("--full", action="store_true")
+    p_gn = sub.add_parser("gain")
+    p_gn.add_argument("paths", nargs="+")
+    p_ns = sub.add_parser("noshuffle")
+    p_ns.add_argument("state", choices=["on", "off"])
+    p_ns.add_argument("paths", nargs="+")
+    p_ap = sub.add_parser("approve")
+    p_ap.add_argument("paths", nargs="+")
+    p_po = sub.add_parser("positions")
+    p_po.add_argument("folder")
+    p_po.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    os.makedirs(STATE, exist_ok=True)
+    lock = open(LOCK_PATH if args.cmd == "intake" else LOCK_PATH + f".{args.cmd}", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("another run is in progress", file=sys.stderr)
+        return 1
+
+    if args.cmd == "intake":
+        return intake(args.dry_run)
+    if args.cmd == "relabel":
+        return relabel(args.folder, args.dry_run)
+    if args.cmd == "positions":
+        return fill_positions(args.folder, args.dry_run)
+    if args.cmd == "dupes":
+        build_duplicates(full=args.full)
+        return 0 if run_scan() else 1
+    if args.cmd == "noshuffle":
+        return noshuffle(args.state == "on", args.paths)
+    if args.cmd == "gain":
+        return compute_gain(args.paths)
+    if args.cmd == "approve":
+        return approve(args.paths)
+    return audit(args.dry_run, args.limit)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

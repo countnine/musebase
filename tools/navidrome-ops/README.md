@@ -28,6 +28,10 @@ Cloudflare R2  amator-navidrome/music
 | `music-mount.service` | `/etc/systemd/system/` | R2를 `/srv/music`에 마운트 |
 | `navidrome-mount-guard` | `/usr/local/sbin/` | 컨테이너 `/music` 마운트가 낡았는지(`deleted`) 보고, 낡았으면 Navidrome 재시작 |
 | `navidrome-mount-guard.service`, `.timer` | `/etc/systemd/system/` | 위 점검을 1분마다 실행 |
+| `music-intake` | `/usr/local/sbin/` | 인박스 수집·태그 보정·중복 목록(`dupes`)·감사 등 CLI (아래 참조) |
+| `music-intake.service`, `.timer` | `/etc/systemd/system/` | `intake`를 10분마다 실행 |
+| `music-review` | `/usr/local/sbin/` | 중복곡 검토 등 관리 웹 페이지(`127.0.0.1:8099`) |
+| `music-review.service` | `/etc/systemd/system/` | 위 페이지를 상시 실행 |
 
 배포: 파일을 위 위치에 복사한 뒤 `systemctl daemon-reload && systemctl enable --now navidrome-mount-guard.timer`.
 감시 스크립트는 재시작을 10분에 한 번 이하로 제한하고, 재시작 직전에 호스트·컨테이너 inode, 항목 수, 최근 프로세스를
@@ -62,15 +66,18 @@ ND_SCANNER_PURGEMISSING: full       # 풀스캔 때만 없어진 곡 기록을 �
   격리 환경 시험에서 곡 행, 좋아요, 빈 앨범이 함께 정리되고 고아 기록이 남지 않음을 확인했다.
 - 회색 곡(스마트 플레이리스트의 `missing` 곡)이 남아 있으면 풀스캔을 한 번 돌리면 정리된다.
 
-## 서버에만 있는 스크립트
+## 수집·검토 스크립트
 
-저장소에는 없고 서버에서만 관리한다. 바꾸기 전에 백업(`*.bak-<날짜>-<이유>`)을 만든다.
+서버에서 실제로 도는 파일을 그대로 저장소에 둔다. 서버를 고치면 이 사본도 같이 고친다(서버 파일과 바이트 단위로 같게 유지).
+서버에서 바꾸기 전에는 백업(`*.bak-<날짜>-<이유>`)을 만든다. 비밀값은 코드에 없고 `/etc/music-intake.env`
+(`ACOUSTID_KEY`, `NAVIDROME_USER`, `NAVIDROME_PASS`, 선택으로 Spotify 키)에서 읽는다. 이 파일은 저장소에 넣지 않는다.
 
-- `/usr/local/sbin/music-intake` (`music-intake.timer`, 10분마다): 인박스 → `/srv/music` 이동, 태그·BPM·커버·ReplayGain,
+- `music-intake` (`music-intake.timer`, 10분마다): 인박스 → `/srv/music` 이동, 태그·BPM·커버·ReplayGain,
   `dupes`(중복 목록 다시 만들기, 태그 캐시 `dup-tags.json`, `--full`로 캐시 무시), `audit`, `relabel` 등.
   중복 판정은 같은 MusicBrainz trackid 또는 같은 제목+아티스트(길이 무관, 사람이 검토).
-- `/usr/local/sbin/music-review` (`127.0.0.1:8099`, Caddy 기본 인증 뒤의 `/admin/*`): 중복곡 검토, 플레이리스트 편집, suspect, 휴지통 이동.
+- `music-review` (`127.0.0.1:8099`, Caddy 기본 인증 뒤의 `/admin/*`): 중복곡 검토, 플레이리스트 편집, suspect, 휴지통 이동.
   휴지통은 `/srv/inbox/trash/<시각>/`이며 비울 때까지 삭제가 아니다. 이동 직후 위의 "한 번만 `always`" 스캔이 돈다.
+- 두 스크립트는 `/home/ubuntu/bpm-venv/bin/python`(BPM 분석 라이브러리가 든 가상환경)으로 실행한다. 이 가상환경은 저장소에 없다.
 - 전환 직전 서버 파일 원본: `/home/ubuntu/mount-migration-20261221/` (롤백용).
 
 ## 롤백(마운트 전환을 되돌릴 때)
