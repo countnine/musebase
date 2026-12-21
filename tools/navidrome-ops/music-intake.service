@@ -1,0 +1,14 @@
+[Unit]
+Description=Music intake: /srv/inbox/incoming -> /srv/music (tags, BPM, cover, ReplayGain, scan)
+After=docker.service
+Requires=docker.service
+Requires=music-mount.service
+After=music-mount.service
+ConditionPathIsMountPoint=/srv/music
+
+[Service]
+Type=oneshot
+User=ubuntu
+EnvironmentFile=/etc/music-intake.env
+ExecStart=/home/ubuntu/bpm-venv/bin/python /usr/local/sbin/music-intake intake
+TimeoutStartSec=6h

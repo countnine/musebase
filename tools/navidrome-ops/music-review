@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""관리 페이지 (/admin, oracle-a1 127.0.0.1:8099). Caddy의 기본 인증 뒤에서만 노출한다.
+
+/admin/dupes                 중복곡 검토: 그룹별 남길 곡 선택, 체크된 곡 일괄 휴지통 이동, 좋아요
+/admin/playlist?name=…&page=N  플레이리스트 편집: 페이지 나눔, 전체 선택/해제,
+                             noshuffle 붙이기/떼기, ReplayGain 계산, 휴지통 이동
+/admin/suspect?sort=…        길이 불일치(Suspect) 곡: 파일 길이·정식 발매 길이·차이. 행을 누르면 웹 플레이어로 듣고,
+                             선택한 곡을 정상 처리(duration-ok)·삭제(휴지통)·삭제+실패 목록 추가
+/admin/audio?path=…          mp3 스트리밍(Range 지원). 플레이어용
+/admin/failed                Soulseek 다운로드 실패 목록(failed_downloads.csv). 읽기 전용
+
+삭제하지 않고 /srv/inbox/trash/<시각>/ 로 옮긴다. 오래 걸리는 작업(목록 갱신, ReplayGain 계산)은
+백그라운드로 돌리고, 진행 배너를 끝날 때까지 3초마다 새로고침한다.
+"""
+import csv
+import hashlib
+import html
+import http.server
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+LIB = "/srv/music"
+PLAYLISTS = f"{LIB}/Playlists"
+TRASH = "/srv/inbox/trash"
+GROUPS_JSON = "/srv/inbox/.state/duplicates.json"
+ENV_PATH = "/etc/music-intake.env"
+INTAKE = "/usr/local/sbin/music-intake"
+PYTHON = "/home/ubuntu/bpm-venv/bin/python"
+NAV_DB = "/var/lib/docker/volumes/navidrome_navidrome-data/_data/navidrome.db"
+NAV_URL = "http://127.0.0.1:4533"
+PORT = 8099
+ADMIN = "/admin"
+DUPES = f"{ADMIN}/dupes"
+PLAYLIST = f"{ADMIN}/playlist"
+SUSPECT = f"{ADMIN}/suspect"
+FAILED = f"{ADMIN}/failed"
+INTAKE_DB = "/srv/inbox/.state/intake.sqlite"
+FAILED_CSV = "/home/ubuntu/soulseek-run/failed_downloads.csv"
+PAGE_SIZE = 100
+
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+FLASH = {"msg": ""}
+PENDING = {"note": ""}  # 휴지통 이동 뒤 목록 갱신 방식을 고르기를 기다리는 중
+
+
+def load_env():
+    env = {}
+    try:
+        with open(ENV_PATH, encoding="utf-8") as fh:
+            for line in fh:
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, v = line.strip().split("=", 1)
+                    env[k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return env
+
+
+def nav_query(sql, params=()):
+    code = (
+        "import sqlite3,json,sys\n"
+        f"db=sqlite3.connect('file:{NAV_DB}?mode=ro',uri=True)\n"
+        "q=json.loads(sys.stdin.read())\n"
+        "print(json.dumps(db.execute(q[0],q[1]).fetchall()))\n"
+    )
+    res = subprocess.run(
+        ["sudo", "-n", "python3", "-c", code],
+        input=json.dumps([sql, list(params)]), capture_output=True, text=True, timeout=120,
+    )
+    if res.returncode:
+        raise RuntimeError("navidrome db read failed")
+    return json.loads(res.stdout)
+
+
+def snapshot():
+    env = load_env()
+    user = env.get("NAVIDROME_USER", "jay")
+    rows = nav_query("select id, path, album, title, artist, comment, rg_track_gain from media_file")
+    media = {r[1]: {"id": r[0], "album": r[2], "title": r[3], "artist": r[4],
+                    "comment": r[5] or "", "gain": r[6]} for r in rows}
+    uid = nav_query("select id from user where user_name = ?", [user])
+    starred = set()
+    if uid:
+        starred = {r[0] for r in nav_query(
+            "select mf.path from annotation a join media_file mf on mf.id = a.item_id "
+            "where a.item_type = 'media_file' and a.user_id = ? and a.starred = 1", [uid[0][0]])}
+    return media, starred
+
+
+def load_groups():
+    try:
+        with open(GROUPS_JSON, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return []
+
+
+def save_groups(groups):
+    tmp = GROUPS_JSON + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(groups, fh, ensure_ascii=False)
+    os.replace(tmp, GROUPS_JSON)
+
+
+def safe_path(rel):
+    full = os.path.normpath(os.path.join(LIB, rel))
+    if not full.startswith(LIB + os.sep) or not os.path.isfile(full):
+        return None
+    return full
+
+
+def subsonic(endpoint, params):
+    env = load_env()
+    user, pw = env.get("NAVIDROME_USER", "jay"), env.get("NAVIDROME_PASS", "")
+    if not pw:
+        raise RuntimeError("NAVIDROME_PASS가 /etc/music-intake.env 에 없어서 좋아요를 설정할 수 없습니다.")
+    salt = secrets.token_hex(6)
+    token = hashlib.md5((pw + salt).encode()).hexdigest()
+    q = urllib.parse.urlencode({"u": user, "t": token, "s": salt, "v": "1.16.1", "c": "music-review", "f": "json", **params})
+    with urllib.request.urlopen(f"{NAV_URL}/rest/{endpoint}?{q}", timeout=30) as resp:
+        body = json.loads(resp.read())["subsonic-response"]
+    if body.get("status") != "ok":
+        raise RuntimeError(body.get("error", {}).get("message", "subsonic error"))
+
+
+def start_job(key, note, cmd):
+    """백그라운드 작업. 같은 키가 돌고 있으면 시작하지 않고 False를 돌려준다."""
+    with JOBS_LOCK:
+        if JOBS.get(key, {}).get("state") == "running":
+            return False
+        JOBS[key] = {"state": "running", "message": note, "started": time.time()}
+
+    def run():
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        with JOBS_LOCK:
+            took = time.time() - JOBS[key]["started"]
+            if res.returncode == 0:
+                JOBS[key] = {"state": "done", "message": f"{note} · 완료 ({took:.0f}초)", "started": 0.0}
+            else:
+                JOBS[key] = {"state": "error", "message": f"{note} · 실패 (관리자 확인 필요)", "started": 0.0}
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def job_banners(keys):
+    parts, refreshing = [], False
+    with JOBS_LOCK:
+        for key in keys:
+            job = JOBS.get(key)
+            if not job:
+                continue
+            if job["state"] == "running":
+                refreshing = True
+                parts.append('<p class="busy">⏳ %s (경과 %d초) — 끝나면 자동으로 새로고침됩니다.</p>'
+                             % (html.escape(job["message"]), time.time() - job["started"]))
+            elif job["state"] == "done":
+                parts.append(f'<p class="ok">✔ {html.escape(job["message"])}</p>')
+            else:
+                parts.append(f'<p class="msg">{html.escape(job["message"])}</p>')
+    note = PENDING["note"]
+    with JOBS_LOCK:
+        dupes_running = JOBS.get("dupes", {}).get("state") == "running"
+    if note and not dupes_running:
+        parts.append(
+            '<form method="post" action="%s/action" class="msg">%s — 중복 목록을 다시 만들까요? '
+            '<button name="action" value="refresh:changed" type="submit">바뀐 파일만 스캔</button>'
+            '<button name="action" value="refresh:full" type="submit">전부 스캔</button>'
+            '<button name="action" value="refresh:skip" type="submit">나중에</button></form>'
+            % (DUPES, html.escape(note)))
+    return "".join(parts), refreshing
+
+
+SCAN_CMD = ["sudo", "-n", "/usr/bin/docker", "exec", "navidrome", "navidrome", "scan"]
+
+
+PURGE_SCAN_CMD = ["sudo", "-n", "/usr/bin/docker", "exec", "-e", "ND_SCANNER_PURGEMISSING=always",
+                  "navidrome", "navidrome", "scan"]
+
+
+def purge_scan_ok():
+    """휴지통 이동 직후 스캔에서 '없어진 곡 기록 삭제'를 켜도 안전한지 본다.
+
+    평소 설정은 풀스캔에서만 지운다(PURGEMISSING=full). 마운트가 낡거나 비어 있을 때 변경분 스캔이
+    곡 기록을 지우지 않게, 컨테이너가 보는 /music 항목 수가 호스트와 거의 같을 때만 켠다."""
+    try:
+        host = len(os.listdir(LIB))
+        out = subprocess.run(["sudo", "-n", "/usr/bin/docker", "exec", "navidrome", "sh", "-c",
+                              "find /music -maxdepth 1 | wc -l"], capture_output=True, text=True, timeout=30).stdout
+        ctr = int(out.strip()) - 1   # find 는 /music 자신도 센다
+    except Exception:
+        return False
+    return host > 100 and ctr >= host * 0.98
+
+
+def refresh_dupes(note):
+    # 휴지통으로 옮긴 직후에는 Navidrome 스캔(변경분, 수십 초)만 자동으로 돌린다.
+    # 방금 옮긴 곡의 DB 기록(스마트 플레이리스트의 회색 곡 포함)도 이 스캔에서 같이 지운다.
+    # 중복 목록 다시 만들기는 오래 걸리므로 바로 시작하지 않고, 배너에서
+    # '바뀐 파일만 스캔' / '전부 스캔' 중 고르게 한다.
+    if purge_scan_ok():
+        start_job("scan", "Navidrome 스캔(없어진 곡 기록 정리 포함)", PURGE_SCAN_CMD)
+    else:
+        start_job("scan", "Navidrome 스캔(마운트 확인 실패로 기록 정리 없이)", SCAN_CMD)
+    PENDING["note"] = note
+    return True
+
+
+def prune_groups(groups, removed):
+    out = []
+    for g in groups:
+        rest = [it for it in g if it["rel"] not in removed]
+        if len(rest) > 1:
+            out.append(rest)
+    return out
+
+
+def move_to_trash(rels):
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest_root = os.path.join(TRASH, stamp)
+    moved = []
+    for rel in rels:
+        src = safe_path(rel)
+        if src is None:
+            continue
+        dst = os.path.join(dest_root, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.move(src, dst)
+        moved.append(rel)
+    return moved, dest_root
+
+
+def page(title, body, refresh=False, wide=False):
+    meta = '<meta http-equiv="refresh" content="3">' if refresh else ""
+    width = 1400 if wide else 1000
+    return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">{meta}
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<style>
+body{{font-family:sans-serif;max-width:{width}px;margin:24px auto;padding:0 12px;color:#222}}
+table{{border-collapse:collapse;width:100%;font-size:13px}}
+th,td{{border-bottom:1px solid #ddd;padding:4px 8px;text-align:left;vertical-align:top}}
+th{{background:#f4f4f4;position:sticky;top:0}} td.num{{text-align:right;white-space:nowrap}}
+.big{{color:#b00;font-weight:bold}}
+section{{border:1px solid #ccc;border-radius:6px;padding:12px 16px;margin:12px 0}}
+h2{{font-size:17px;margin:0 0 8px}}
+label{{display:block;padding:3px 0;font-size:14px}}
+.reg{{color:#0a6;font-weight:bold}} .nonreg{{color:#a60}} .star{{color:#d90}} .best{{color:#0a7d2c;font-weight:bold}}
+.msg{{background:#fff6d6;border:1px solid #e0c060;padding:8px 12px;border-radius:4px}}
+.busy{{background:#e8f0ff;border:1px solid #7aa0e0;padding:8px 12px;border-radius:4px}}
+.ok{{background:#e9f8ee;border:1px solid #6ab88a;padding:8px 12px;border-radius:4px}}
+.nogain{{color:#b00;font-weight:bold}}
+button{{margin:6px 6px 0 0;padding:6px 12px}} code{{font-size:12px}}
+.bar{{position:sticky;top:0;background:#fff;padding:8px 0;border-bottom:1px solid #ddd;z-index:1}}
+.pager a{{margin-right:8px}}
+</style></head><body>
+<p><a href="{ADMIN}">관리 홈</a> · <a href="{DUPES}">중복곡 검토</a> · <a href="{SUSPECT}">길이 불일치(Suspect)</a> · <a href="{FAILED}">다운로드 실패</a></p>
+<h1>{html.escape(title)}</h1>
+{body}
+</body></html>"""
+
+
+def type_label(album_type):
+    if album_type == "Album":
+        return '<span class="reg">정규 앨범</span>'
+    if not album_type:
+        return '<span class="nonreg">미확인</span>'
+    return f'<span class="nonreg">{html.escape(album_type)}</span>'
+
+
+def keep_rank(item):
+    return (item.get("album_tracks", 0), 1 if item.get("in_folder") else 0, item["bitrate"], item["size_mb"])
+
+
+def render_dupes(groups, media, starred, msg=""):
+    banner, refreshing = job_banners(["scan", "dupes"])
+    parts = [banner]
+    if msg:
+        parts.append(f'<p class="msg">{html.escape(msg)}</p>')
+    parts.append("<p>그룹마다 <b>남길 곡을 하나만</b> 고릅니다(라디오). 남길 곡은 삭제 대상에서 자동으로 빠지고, "
+                 "같은 곡에 ‘좋아요’도 설정할 수 있습니다. 나머지 곡은 삭제 대상으로 체크됩니다(체크 해제 가능). "
+                 "기본 남길 곡은 <b>앨범 트랙 수가 가장 많은 곡</b>(같으면 별도 폴더, 비트레이트 순)입니다. "
+                 "삭제는 <code>/srv/inbox/trash/&lt;시각&gt;/</code>로 옮기는 방식입니다.</p>")
+    if not groups:
+        parts.append("<p>중복 그룹이 없습니다.</p>")
+    parts.append(f'<form method="post" action="{DUPES}/action" id="bulkform">')
+    parts.append('<div class="bar"><button name="action" value="trash" type="submit">'
+                 '체크된 중복곡 일괄 휴지통 이동</button> <span>그룹 %d개</span></div>' % len(groups))
+    for gi, group in enumerate(groups):
+        keep = max(group, key=keep_rank)
+        first = group[0]
+        parts.append(f'<section><h2>{html.escape(first["artist"])} — {html.escape(first["title"])}</h2>')
+        for item in group:
+            is_keep = item is keep
+            pre = "" if is_keep else " checked"
+            radio_pre = " checked" if is_keep else ""
+            star = ' <span class="star">★좋아요</span>' if item["rel"] in starred else ""
+            where = "별도 폴더" if item.get("in_folder") else "루트(플랫)"
+            mark = ' <span class="best">[남길 추천]</span>' if is_keep else ' <span class="nonreg">[삭제 추천]</span>'
+            parts.append(
+                f'<label><input type="radio" name="keep_{gi}" data-group="{gi}" value="{html.escape(item["rel"])}"{radio_pre}> '
+                f'남길 곡 · 좋아요 대상 '
+                f'<input type="checkbox" name="path" data-group="{gi}" value="{html.escape(item["rel"])}"{pre}> 삭제 대상{mark} · '
+                f'앨범: {html.escape(item.get("album") or "-")} ({item.get("album_tracks", 0)}곡) · '
+                f'{where} · {type_label(item.get("album_type", ""))} · '
+                f'{item["dur"]:.0f}초 · {item["bitrate"]}kbps · {item["size_mb"]:.1f}MB{star}<br>'
+                f'<code>{html.escape(item["rel"])}</code></label>'
+            )
+        parts.append(f'<button name="action" value="star:{gi}" type="submit">이 그룹에서 선택한 곡에 좋아요</button>'
+                     '</section>')
+    parts.append("</form>")
+    parts.append("""<script>
+document.querySelectorAll('input[type=radio][data-group]').forEach(function (r) {
+  r.addEventListener('change', function () {
+    document.querySelectorAll('input[type=checkbox][data-group="' + r.dataset.group + '"]').forEach(function (c) {
+      c.checked = (c.value !== r.value);
+    });
+  });
+});
+</script>""")
+    return page("중복곡 검토", "".join(parts), refresh=refreshing)
+
+
+def handle_dupes_action(form):
+    groups = load_groups()
+    action = form.get("action", [""])[0]
+
+    if action in ("refresh:changed", "refresh:full", "refresh:skip"):
+        PENDING["note"] = ""
+        if action == "refresh:skip":
+            return "중복 목록 다시 만들기를 건너뛰었습니다. (삭제한 곡은 목록에서 이미 빠져 있습니다)"
+        full = action == "refresh:full"
+        label = "전부 스캔" if full else "바뀐 파일만 스캔"
+        cmd = [PYTHON, INTAKE, "dupes"] + (["--full"] if full else [])
+        if not start_job("dupes", f"중복 목록 다시 만들기({label})", cmd):
+            raise ValueError("다른 갱신 작업이 진행 중입니다. 끝난 뒤 다시 시도하세요.")
+        return f"{label}으로 중복 목록을 다시 만듭니다."
+
+    if action.startswith("star:"):
+        try:
+            gi = int(action.split(":", 1)[1])
+        except ValueError:
+            raise ValueError("잘못된 요청입니다.")
+        if not (0 <= gi < len(groups)):
+            raise ValueError("그룹을 찾을 수 없습니다. 목록을 새로고침하세요.")
+        group_rels = [item["rel"] for item in groups[gi]]
+        keep = form.get(f"keep_{gi}", [""])[0]
+        if keep not in group_rels:
+            raise ValueError("좋아요를 남길 곡을 먼저 선택하세요.")
+        media, _ = snapshot()
+        if keep not in media:
+            raise ValueError("Navidrome에 없는 곡입니다. 스캔 후 다시 시도하세요.")
+        subsonic("star.view", {"id": media[keep]["id"]})
+        return f"좋아요를 설정했습니다: {keep}"
+
+    if action != "trash":
+        raise ValueError("알 수 없는 작업입니다.")
+
+    selected = set(form.get("path", []))
+    if not selected:
+        raise ValueError("체크된 곡이 없습니다.")
+    to_move = []
+    for gi, group in enumerate(groups):
+        rels = [it["rel"] for it in group]
+        keeper = form.get(f"keep_{gi}", [""])[0]
+        if keeper not in rels:
+            keeper = max(group, key=keep_rank)["rel"]
+        to_move += [r for r in rels if r in selected and r != keeper]
+    moved, dest_root = move_to_trash(to_move)
+    if not moved:
+        return "옮길 곡이 없습니다."
+    save_groups(prune_groups(groups, set(moved)))
+    refresh_dupes(f"{len(moved)}곡을 휴지통으로 옮김")
+    return f"{len(moved)}곡을 휴지통으로 옮겼습니다: {dest_root}"
+
+
+def playlist_names():
+    return sorted(r[0] for r in nav_query("select name from playlist order by name"))
+
+
+def playlist_tracks(name):
+    res = subprocess.run(["sudo", "-n", "docker", "exec", "navidrome", "navidrome", "pls", "export", "-p", name],
+                         capture_output=True, text=True, timeout=300)
+    if res.returncode:
+        raise RuntimeError(f"플레이리스트를 읽을 수 없습니다: {name}")
+    rels = []
+    for line in res.stdout.splitlines():
+        if line.startswith("/music/"):
+            rels.append(line[len("/music/"):])
+    return rels
+
+
+def render_index():
+    items = "".join(f'<li><a href="{PLAYLIST}?name={urllib.parse.quote(n)}">{html.escape(n)}</a></li>'
+                    for n in playlist_names())
+    body = (f'<ul><li><a href="{DUPES}">중복곡 검토</a></li>'
+            f'<li><a href="{SUSPECT}">길이 불일치(Suspect) 곡</a></li>'
+            f'<li><a href="{FAILED}">다운로드 실패 목록</a></li></ul>'
+            f'<h2>플레이리스트 (편집)</h2><ul>{items or "<li>없음</li>"}</ul>')
+    return page("관리", body)
+
+
+def render_playlist(name, page_no, media, starred, msg=""):
+    banner, refreshing = job_banners(["gain", "scan", "dupes"])
+    rels = playlist_tracks(name)
+    total = len(rels)
+    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    page_no = min(max(1, page_no), pages)
+    chunk = rels[(page_no - 1) * PAGE_SIZE: page_no * PAGE_SIZE]
+    q = urllib.parse.quote(name)
+
+    parts = [banner]
+    if msg:
+        parts.append(f'<p class="msg">{html.escape(msg)}</p>')
+    parts.append(f"<p>플레이리스트 <b>{html.escape(name)}</b>: 총 {total}곡 · {page_no}/{pages} 페이지 "
+                 f"(한 페이지 {PAGE_SIZE}곡). 선택한 곡에 noshuffle을 붙이거나 떼고, ReplayGain을 계산하거나, 휴지통으로 옮길 수 있습니다.</p>")
+
+    pager = []
+    if page_no > 1:
+        pager.append(f'<a href="{PLAYLIST}?name={q}&page={page_no - 1}">« 이전</a>')
+    pager.append(f"{page_no} / {pages}")
+    if page_no < pages:
+        pager.append(f'<a href="{PLAYLIST}?name={q}&page={page_no + 1}">다음 »</a>')
+    pager_html = f'<div class="pager">{" ".join(pager)}</div>'
+
+    parts.append(f'<form method="post" action="{PLAYLIST}/action" id="plform">')
+    parts.append(f'<input type="hidden" name="name" value="{html.escape(name)}">')
+    parts.append(f'<input type="hidden" name="page" value="{page_no}">')
+    parts.append('<div class="bar">'
+                 '<label><input type="checkbox" id="selall"> 이 페이지 전체 선택/해제</label> '
+                 '<button name="action" value="on" type="submit">noshuffle 붙이기</button>'
+                 '<button name="action" value="off" type="submit">noshuffle 떼기</button>'
+                 '<button name="action" value="gain" type="submit">ReplayGain 계산</button>'
+                 '<button name="action" value="delete" type="submit" '
+                 'onclick="return confirm(\'선택한 곡을 휴지통으로 옮깁니다. 계속할까요?\')">휴지통으로 이동</button>'
+                 f'{pager_html}</div>')
+    for rel in chunk:
+        info = media.get(rel, {})
+        flag = ' <span class="nonreg">[noshuffle]</span>' if "noshuffle" in info.get("comment", "") else ""
+        gain = ' <span class="nogain">[gain 없음]</span>' if info.get("gain") is None else ""
+        star = ' <span class="star">★</span>' if rel in starred else ""
+        parts.append(
+            f'<label><input type="checkbox" name="path" class="rowbox" value="{html.escape(rel)}"> '
+            f'{html.escape(info.get("artist", "") or "-")} — {html.escape(info.get("title", "") or rel)} · '
+            f'앨범: {html.escape(info.get("album", "") or "-")}{flag}{gain}{star}<br>'
+            f'<code>{html.escape(rel)}</code></label>'
+        )
+    parts.append(f'<div class="bar">{pager_html}</div></form>')
+    parts.append("""<script>
+document.getElementById('selall').addEventListener('change', function (e) {
+  document.querySelectorAll('input.rowbox').forEach(function (c) { c.checked = e.target.checked; });
+});
+</script>""")
+    return page(f"플레이리스트: {name}", "".join(parts), refresh=refreshing)
+
+
+FILTER_JS = """<script>
+document.getElementById('q').addEventListener('input', function (e) {
+  var t = e.target.value.toLowerCase(), n = 0;
+  document.querySelectorAll('tbody tr').forEach(function (r) {
+    var show = r.textContent.toLowerCase().indexOf(t) !== -1;
+    r.style.display = show ? '' : 'none';
+    if (show) n++;
+  });
+  document.getElementById('shown').textContent = n;
+});
+</script>"""
+
+
+def fmt_sec(sec):
+    if sec is None:
+        return "-"
+    m, s = divmod(int(round(sec)), 60)
+    return f"{m}:{s:02d}"
+
+
+def suspect_rows():
+    """Navidrome에서 코멘트에 duration-mismatch가 있고 파일이 있는 곡 + 인입 DB의 길이 대조 값."""
+    rows = nav_query("select path, title, artist, album from media_file where missing = 0 and comment like ?",
+                     ["%duration-mismatch%"])
+    info = {}
+    try:
+        db = sqlite3.connect(f"file:{INTAKE_DB}?mode=ro", uri=True)
+        for path, dur, ref, src, diff in db.execute("select path, duration, ref_sec, ref_src, diff from files"):
+            info[path] = (dur, ref, src, diff)
+        db.close()
+    except sqlite3.Error:
+        pass
+    out = []
+    for path, title, artist, album in rows:
+        dur, ref, src, diff = info.get(os.path.join(LIB, path), (None, None, None, None))
+        out.append({"path": path, "title": title or "", "artist": artist or "", "album": album or "",
+                    "dur": dur, "ref": ref, "src": src or "", "diff": diff})
+    return out
+
+
+PLAYER_HTML = """<div id="player" style="display:none;position:fixed;left:0;right:0;bottom:0;z-index:5;background:#fff;
+border-top:2px solid #777;padding:8px 14px;box-shadow:0 -2px 8px rgba(0,0,0,.2)">
+<div id="now" style="font-size:13px;margin-bottom:4px"></div>
+<audio id="au" controls preload="metadata" style="width:100%"></audio>
+<button type="button" id="restart">처음부터</button><button type="button" id="jumpend">끝 20초 전부터</button>
+<button type="button" id="closeplayer">닫기</button></div>
+<script>
+(function () {
+  var au = document.getElementById('au'), box = document.getElementById('player'), cur = null;
+  function play(row) {
+    if (cur) cur.style.background = '';
+    cur = row; row.style.background = '#e8f0ff';
+    document.getElementById('now').textContent = row.dataset.label;
+    box.style.display = 'block';
+    au.src = '""" + ADMIN + """/audio?path=' + encodeURIComponent(row.dataset.path);
+    au.play().catch(function () {});
+  }
+  document.querySelector('tbody').addEventListener('click', function (e) {
+    if (e.target.closest('input,a,button.nopl')) return;
+    var row = e.target.closest('tr'); if (row && row.dataset.path) play(row);
+  });
+  document.getElementById('restart').onclick = function () { au.currentTime = 0; au.play(); };
+  document.getElementById('jumpend').onclick = function () {
+    if (au.duration) { au.currentTime = Math.max(0, au.duration - 20); au.play(); }
+  };
+  document.getElementById('closeplayer').onclick = function () {
+    au.pause(); au.removeAttribute('src'); box.style.display = 'none';
+    if (cur) cur.style.background = ''; cur = null;
+  };
+  function visibleBoxes() {
+    return Array.prototype.filter.call(document.querySelectorAll('input.rowbox'),
+      function (c) { return c.closest('tr').style.display !== 'none'; });
+  }
+  function count() {
+    document.getElementById('picked').textContent =
+      document.querySelectorAll('input.rowbox:checked').length;
+  }
+  document.getElementById('selall').addEventListener('change', function (e) {
+    visibleBoxes().forEach(function (c) { c.checked = e.target.checked; }); count();
+  });
+  document.querySelector('tbody').addEventListener('change', count);
+})();
+</script>"""
+
+
+def render_suspect(sort, msg=""):
+    banner, refreshing = job_banners(["scan", "dupes"])
+    rows = suspect_rows()
+    if sort == "artist":
+        rows.sort(key=lambda r: (r["artist"].lower(), r["title"].lower()))
+    elif sort == "title":
+        rows.sort(key=lambda r: (r["title"].lower(), r["artist"].lower()))
+    else:
+        sort = "diff"
+        rows.sort(key=lambda r: (r["diff"] is None, -abs(r["diff"] or 0)))
+    known = sum(r["diff"] is not None for r in rows)
+    big = sum(r["diff"] is not None and abs(r["diff"]) >= 10 for r in rows)
+    head = '<th><input type="checkbox" id="selall" title="표시된 곡 전체 선택/해제"></th>' + "".join(
+        f"<th>{label}</th>" if key is None else f'<th><a href="{SUSPECT}?sort={key}">{label}{" ▼" if key == sort else ""}</a></th>'
+        for label, key in (("아티스트", "artist"), ("제목", "title"), ("앨범", None), ("파일 길이", None),
+                           ("정식 길이", None), ("출처", None), ("차이(초)", "diff"), ("경로", None)))
+    body_rows = []
+    for r in rows:
+        diff = r["diff"]
+        diff_html = "-" if diff is None else (
+            f'<span class="big">{diff:+.0f}</span>' if abs(diff) >= 10 else f"{diff:+.0f}")
+        label = f'{r["artist"] or "-"} — {r["title"] or r["path"]} (파일 {fmt_sec(r["dur"])} / 정식 {fmt_sec(r["ref"])})'
+        body_rows.append(
+            f'<tr style="cursor:pointer" data-path="{html.escape(r["path"], quote=True)}" '
+            f'data-label="{html.escape(label, quote=True)}">'
+            f'<td><input type="checkbox" class="rowbox" name="path" value="{html.escape(r["path"], quote=True)}"></td>'
+            f'<td>{html.escape(r["artist"])}</td><td>▶ {html.escape(r["title"])}</td>'
+            f'<td>{html.escape(r["album"])}</td><td class="num">{fmt_sec(r["dur"])}</td>'
+            f'<td class="num">{fmt_sec(r["ref"])}</td><td>{html.escape(r["src"])}</td>'
+            f'<td class="num">{diff_html}</td><td><code>{html.escape(r["path"])}</code></td></tr>')
+    parts = [banner]
+    if msg:
+        parts.append(f'<p class="msg">{html.escape(msg)}</p>')
+    parts.append(
+        f'<p>총 <b>{len(rows)}</b>곡 중 차이 값이 있는 곡 {known}곡, 10초 이상 차이 <span class="big">{big}</span>곡. '
+        f'정식 발매 길이와 3초를 넘게 다른 곡입니다. <b>행을 누르면 아래에 플레이어가 열립니다.</b> '
+        f'리마스터·싱글·라이브 등 버전 차이일 수 있으니 들어 보고 정리하세요.</p>'
+        f'<form method="post" action="{SUSPECT}/action">'
+        f'<input type="hidden" name="sort" value="{html.escape(sort)}">'
+        f'<div class="bar"><input id="q" type="search" placeholder="아티스트·제목·앨범 검색" size="26"> '
+        f'표시 <b id="shown">{len(rows)}</b>곡 · 선택 <b id="picked">0</b>곡 '
+        f'<button name="action" value="ok" type="submit" '
+        f'onclick="return confirm(\'선택한 곡을 정상으로 두고 Suspect에서 뺍니다. 계속할까요?\')">정상 처리(Suspect에서 제외)</button>'
+        f'<button name="action" value="trash" type="submit" '
+        f'onclick="return confirm(\'선택한 곡을 휴지통으로 옮깁니다. 계속할까요?\')">삭제(휴지통)</button>'
+        f'<button name="action" value="trash_fail" type="submit" '
+        f'onclick="return confirm(\'선택한 곡을 휴지통으로 옮기고 다운로드 실패 목록에 추가합니다. 계속할까요?\')">'
+        f'삭제 + 실패 목록에 추가</button></div>'
+        f'<table><thead><tr>{head}</tr></thead><tbody>{"".join(body_rows)}</tbody></table></form>'
+        f'<div style="height:150px"></div>{FILTER_JS}{PLAYER_HTML}')
+    return page("길이 불일치(Suspect) 곡", "".join(parts), refresh=refreshing, wide=True)
+
+
+def render_failed():
+    try:
+        with open(FAILED_CSV, encoding="utf-8-sig", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(FAILED_CSV)))
+    except FileNotFoundError:
+        return page("다운로드 실패 목록", '<p class="msg">failed_downloads.csv 가 없습니다.</p>')
+    reasons = {}
+    for r in rows:
+        reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
+    summary = " · ".join(f"{html.escape(k)} {v}곡" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]))
+    body_rows = "".join(
+        f'<tr><td>{html.escape(r["batch"])}</td><td>{html.escape(r["artist"])}</td><td>{html.escape(r["title"])}</td>'
+        f'<td>{html.escape(r["album"])}</td><td class="num">{html.escape(r["duration"])}</td>'
+        f'<td>{html.escape(r["reason"])}</td></tr>' for r in rows)
+    body = (f'<p>총 <b>{len(rows)}</b>곡 ({summary}). Soulseek에서 MP3와 FLAC 모두 받지 못한 곡입니다. '
+            f'<code>{html.escape(FAILED_CSV)}</code> · {stamp} 기준(다운로드 때 한 번 만든 목록이라 자동 갱신되지 않습니다).</p>'
+            f'<p><input id="q" type="search" placeholder="아티스트·제목·앨범 검색" size="32"> '
+            f'표시 <b id="shown">{len(rows)}</b>곡</p>'
+            f'<table><thead><tr><th>배치</th><th>아티스트</th><th>제목</th><th>앨범</th><th>길이</th><th>사유</th></tr></thead>'
+            f'<tbody>{body_rows}</tbody></table>{FILTER_JS}')
+    return page("다운로드 실패 목록", body, wide=True)
+
+
+def add_failed(items):
+    """삭제한 곡을 다운로드 실패 목록(failed_downloads.csv)에 추가한다. 같은 아티스트·제목은 건너뛴다."""
+    header = ["batch", "title", "artist", "album", "duration", "reason", "spotify_uri"]
+    with JOBS_LOCK:
+        try:
+            with open(FAILED_CSV, encoding="utf-8-sig", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+        except FileNotFoundError:
+            rows = []
+        seen = {(r["artist"].strip().lower(), r["title"].strip().lower()) for r in rows}
+        added = 0
+        for it in items:
+            key = (it["artist"].strip().lower(), it["title"].strip().lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append({"batch": "suspect", "title": it["title"], "artist": it["artist"], "album": it["album"],
+                         "duration": fmt_sec(it["ref"] if it["ref"] is not None else it["dur"]),
+                         "reason": f'길이 불일치로 삭제(파일 {fmt_sec(it["dur"])}, 정식 {fmt_sec(it["ref"])})',
+                         "spotify_uri": ""})
+            added += 1
+        tmp = FAILED_CSV + ".tmp"
+        with open(tmp, "w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=header)
+            w.writeheader()
+            w.writerows(rows)
+        os.replace(tmp, FAILED_CSV)
+    return added
+
+
+def handle_suspect_action(form):
+    action = form.get("action", [""])[0]
+    if action not in ("ok", "trash", "trash_fail"):
+        raise ValueError("알 수 없는 작업입니다.")
+    by_path = {r["path"]: r for r in suspect_rows()}
+    selected = [p for p in dict.fromkeys(form.get("path", [])) if p in by_path]
+    if not selected:
+        raise ValueError("선택한 곡이 없습니다. (목록에 없는 곡은 무시됩니다)")
+
+    if action == "ok":
+        if not start_job("dupes", f"{len(selected)}곡 정상 처리", [PYTHON, INTAKE, "approve", *selected]):
+            raise ValueError("다른 갱신 작업이 진행 중입니다. 끝난 뒤 다시 시도하세요.")
+        return f"{len(selected)}곡을 정상 처리합니다. 스캔이 끝나면 Suspect에서 빠집니다(진행 배너 참고)."
+
+    moved, dest_root = move_to_trash(selected)
+    if not moved:
+        return "옮길 곡이 없습니다."
+    msg = f"{len(moved)}곡을 휴지통으로 옮겼습니다: {dest_root}"
+    if action == "trash_fail":
+        added = add_failed([by_path[p] for p in moved])
+        msg += f" · 다운로드 실패 목록에 {added}곡 추가(이미 있던 {len(moved) - added}곡 제외)"
+    refresh_dupes(f"{len(moved)}곡을 휴지통으로 옮김")
+    return msg
+
+
+def handle_playlist_action(form, name, media):
+    action = form.get("action", [""])[0]
+    rels_in_list = set(playlist_tracks(name))
+    selected = [p for p in form.get("path", []) if p in rels_in_list and p in media]
+    if not selected:
+        raise ValueError("선택한 곡이 없습니다.")
+
+    if action in ("on", "off"):
+        res = subprocess.run([PYTHON, INTAKE, "noshuffle", action, *selected],
+                             capture_output=True, text=True, timeout=900)
+        if res.returncode:
+            raise ValueError("noshuffle 적용에 실패했습니다.")
+        return f"{len(selected)}곡에 noshuffle {'붙임' if action == 'on' else '뗌'} (스캔 후 Shuffle에 반영)"
+
+    if action == "gain":
+        ok = start_job("gain", f"ReplayGain 계산 {len(selected)}곡", [PYTHON, INTAKE, "gain", *selected])
+        if not ok:
+            return "이미 ReplayGain 계산이 진행 중입니다. 끝난 뒤 다시 시도하세요."
+        return f"ReplayGain 계산을 시작했습니다({len(selected)}곡). 진행 배너를 확인하세요."
+
+    if action == "delete":
+        moved, dest_root = move_to_trash(selected)
+        if moved:
+            refresh_dupes(f"{len(moved)}곡을 휴지통으로 옮김")
+        return f"{len(moved)}곡을 휴지통으로 옮겼습니다: {dest_root}"
+
+    raise ValueError("알 수 없는 작업입니다.")
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def _send(self, body, status=200):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _redirect(self, location):
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _serve_audio(self, rel):
+        full = safe_path(rel) if rel.lower().endswith(".mp3") else None
+        if full is None:
+            self.send_error(404)
+            return
+        size = os.path.getsize(full)
+        start, end, status = 0, size - 1, 200
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            if start > end or start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        self.send_response(status)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "private, max-age=300")
+        self.send_header("Content-Length", str(end - start + 1))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with open(full, "rb") as fh:
+                fh.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = fh.read(min(65536, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _flash(self):
+        msg, FLASH["msg"] = FLASH["msg"], ""
+        return msg
+
+    def do_GET(self):
+        url = urllib.parse.urlparse(self.path)
+        path = url.path.rstrip("/")
+        query = urllib.parse.parse_qs(url.query)
+        try:
+            if path == ADMIN:
+                self._send(render_index())
+            elif path == f"{DUPES}/action":
+                self._redirect(DUPES)
+            elif path == f"{PLAYLIST}/action":
+                self._redirect(ADMIN)
+            elif path == f"{ADMIN}/audio":
+                self._serve_audio(query.get("path", [""])[0])
+            elif path == f"{SUSPECT}/action":
+                self._redirect(SUSPECT)
+            elif path == SUSPECT:
+                self._send(render_suspect(query.get("sort", ["diff"])[0], self._flash()))
+            elif path == FAILED:
+                self._send(render_failed())
+            elif path == DUPES:
+                media, starred = snapshot()
+                self._send(render_dupes(load_groups(), media, starred, self._flash()))
+            elif path == PLAYLIST:
+                name = query.get("name", [""])[0]
+                if name not in playlist_names():
+                    self.send_error(404)
+                    return
+                try:
+                    page_no = int(query.get("page", ["1"])[0])
+                except ValueError:
+                    page_no = 1
+                media, starred = snapshot()
+                self._send(render_playlist(name, page_no, media, starred, self._flash()))
+            else:
+                self.send_error(404)
+        except Exception as e:
+            self._send(page("오류", f"<p class='msg'>{html.escape(str(e))}</p>"), 500)
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        length = int(self.headers.get("Content-Length", 0))
+        form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
+        try:
+            if path == f"{DUPES}/action":
+                FLASH["msg"] = handle_dupes_action(form)
+                self._redirect(DUPES)
+            elif path == f"{SUSPECT}/action":
+                sort = form.get("sort", ["diff"])[0]
+                try:
+                    FLASH["msg"] = handle_suspect_action(form)
+                except ValueError as e:
+                    FLASH["msg"] = str(e)
+                self._redirect(f"{SUSPECT}?sort={urllib.parse.quote(sort)}")
+            elif path == f"{PLAYLIST}/action":
+                name = form.get("name", [""])[0]
+                page_no = form.get("page", ["1"])[0]
+                back = f"{PLAYLIST}?name={urllib.parse.quote(name)}&page={page_no}"
+                try:
+                    if name not in playlist_names():
+                        raise ValueError("플레이리스트를 찾을 수 없습니다.")
+                    FLASH["msg"] = handle_playlist_action(form, name, snapshot()[0])
+                except ValueError as e:
+                    FLASH["msg"] = str(e)
+                self._redirect(back)
+            else:
+                self.send_error(404)
+        except ValueError as e:
+            FLASH["msg"] = str(e)
+            self._redirect(DUPES)
+        except Exception as e:
+            FLASH["msg"] = f"오류: {e}"
+            self._redirect(DUPES)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+if __name__ == "__main__":
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    server.serve_forever()
