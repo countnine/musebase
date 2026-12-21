@@ -29,7 +29,7 @@ import argparse, datetime, json, os, re, subprocess, sys, time, urllib.error, ur
 
 ND_DB = "/var/lib/docker/volumes/navidrome_navidrome-data/_data/navidrome.db"
 LYRICS_DB = "/var/lib/musebase/lyrics.db"
-MUSIC_ROOT = "/srv/b2/music"            # 컨테이너의 /music
+MUSIC_ROOT = "/srv/music"                   # 컨테이너의 /music
 CONTAINER = "navidrome"
 API = "http://127.0.0.1:5180/musebase/v1/lyrics"
 STATE = os.path.expanduser("~/.local/state/musebase-lrc/state.json")
