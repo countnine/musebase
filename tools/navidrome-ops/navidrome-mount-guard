@@ -1,0 +1,30 @@
+#!/bin/bash
+# 컨테이너의 /music 마운트가 낡았는지(`deleted`) 1분마다 보고, 낡았으면 navidrome 를 재시작한다.
+# 낡은 마운트에서는 컨테이너가 R2 의 변경(새 파일·삭제)을 못 봐서 스캔이 헛돈다.
+# 재시작 때 그 순간의 진단 정보(inode, 목록 수, 최근 프로세스)를 journal 에 남긴다. 원인 추적용.
+# 환경변수(시험용): CONTAINER, HOSTDIR, DRY=1(재시작 안 함), MINGAP(재시작 최소 간격 초)
+set -u
+CONTAINER=${CONTAINER:-navidrome}
+HOSTDIR=${HOSTDIR:-/srv/music}
+MINGAP=${MINGAP:-600}
+STAMP=${STAMP:-/run/navidrome-mount-guard.last}
+
+root=$(docker exec "$CONTAINER" grep ' /music ' /proc/self/mountinfo 2>/dev/null | head -1 | cut -d' ' -f4)
+if [ -z "$root" ]; then echo "skip: 컨테이너가 응답하지 않거나 /music 마운트가 없다"; exit 0; fi
+case "$root" in
+  *deleted*) ;;
+  *) exit 0 ;;
+esac
+
+hino=$(stat -c %i "$HOSTDIR" 2>&1)
+cino=$(docker exec "$CONTAINER" stat -c %i /music 2>&1)
+hn=$(ls -A "$HOSTDIR" 2>/dev/null | wc -l)
+cn=$(( $(docker exec "$CONTAINER" find /music -maxdepth 1 2>/dev/null | wc -l) - 1 ))
+echo "STALE: mount-root=$root host_inode=$hino container_inode=$cino host_entries=$hn container_entries=$cn"
+echo "-- 최근 시작된 프로세스"; ps -eo lstart,cmd --sort=-start_time | grep -E "restic|rclone mount|/app/navidrome|music-|lrc-sync" | grep -v -E "grep|mount-guard" | head -6 | cut -c1-160
+
+now=$(date +%s); last=$(cat "$STAMP" 2>/dev/null || echo 0)
+if [ $((now-last)) -lt "$MINGAP" ]; then echo "skip: 마지막 재시작이 ${MINGAP}초 이내라 건너뜀"; exit 0; fi
+if [ "${DRY:-0}" = 1 ]; then echo "DRY: 재시작하지 않음"; exit 0; fi
+echo "$now" > "$STAMP"
+docker restart "$CONTAINER" >/dev/null && echo "RESTARTED $CONTAINER"

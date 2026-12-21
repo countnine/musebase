@@ -1,0 +1,7 @@
+[Unit]
+Description=Navidrome /music 마운트가 낡았는지(deleted) 확인하고 낡았으면 재시작
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/navidrome-mount-guard

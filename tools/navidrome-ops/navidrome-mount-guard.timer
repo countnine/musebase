@@ -1,0 +1,10 @@
+[Unit]
+Description=Navidrome 마운트 점검(1분마다)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

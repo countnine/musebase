@@ -1,0 +1,24 @@
+[Unit]
+Description=Mount the music library (Cloudflare R2: amator-navidrome/music) on /srv/music
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=notify
+User=ubuntu
+# 스토리지를 바꿀 때(다른 R2 버킷·S3·B2 등)는 아래 ExecStart 의 원격(r2:amator-navidrome/music)만 바꾼다.
+# 다른 곳은 전부 /srv/music 과 이 유닛 이름(music-mount.service)만 쓴다.
+# 하위 폴더가 아니라 마운트의 루트를 컨테이너에 붙이므로, 폴더 노드가 교체돼도 컨테이너 마운트가 낡지 않는다.
+# mount2 를 써야 한다. rclone 1.60 의 mount 는 파일 xattr 조회에 EIO 를 돌려줘 restic 이 전부 건너뛴다.
+# rclone 은 /opt/rclone 의 공식 빌드를 쓴다. apt 1.60.1 은 R2 업로드가 501 NotImplemented 로 실패한다.
+ExecStart=/opt/rclone/rclone mount2 r2:amator-navidrome/music /srv/music --config /home/ubuntu/.config/rclone/rclone.conf --allow-other --umask 022 --vfs-cache-mode full --cache-dir /home/ubuntu/.cache/rclone-r2 --vfs-cache-max-size 2G --vfs-cache-max-age 720h --dir-cache-time 5m
+# 마운트가 (다시) 붙으면 컨테이너의 bind mount를 새로 잡는다
+ExecStartPost=-/usr/bin/docker restart navidrome
+ExecStop=-/usr/bin/docker stop navidrome
+ExecStop=-/usr/bin/fusermount3 -uz /srv/music
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=5min
+
+[Install]
+WantedBy=multi-user.target
